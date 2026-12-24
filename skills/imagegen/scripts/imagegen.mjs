@@ -1,15 +1,33 @@
 #!/usr/bin/env node
 /**
  * imagegen CLI — protocol-independent image generation & editing against the
- * OpenAI Images API. Bundled with the pi-model-images skill and invoked by
- * the agent through the shell, replacing the former registered `imagegen`
+ * OpenAI Images API, plus a native channel for Google Gemini / Nano Banana
+ * image models (POST {geminiBaseUrl}/interactions, Google Interactions API,
+ * Api-Revision 2026-05-20). Bundled with the pi-model-images skill and invoked
+ * by the agent through the shell, replacing the former registered `imagegen`
  * tool (the tool list stays lean; the skill routes on demand).
  *
  * Configuration is identical to the former tool:
  *   ~/.pi/agent/pi-model-images.json  (agent dir honors PI_CODING_AGENT_DIR)
- *     { "baseUrl", "apiKey", "model", "size", "quality", "background" }
+ *     { "baseUrl", "apiKey", "model", "size", "quality", "background", "complexity",
+ *       "geminiBaseUrl", "geminiApiKey", "aspectRatio", "thinkingLevel" }
  * with PI_IMAGEGEN_* env overrides (env > file > default; apiKey falls back
- * to OPENAI_API_KEY; "$VAR"/"${VAR}" env references are resolved).
+ * to OPENAI_API_KEY, geminiApiKey to apiKey / GEMINI_API_KEY / GOOGLE_API_KEY;
+ * "$VAR"/"${VAR}" env references are resolved).
+ * `complexity` (GPT Image 2.6 planning effort: low|medium|high) is optional and
+ * left out of the request when unset, so older models / gateways never see it.
+ * `quality` additionally accepts xhigh|max and `size` a custom WIDTHxHEIGHT on
+ * the GPT Image 2.5 / 2.6 Sunburst/Flare models.
+ *
+ * Routing is automatic: model ids matching gemini-* (optionally prefixed with
+ * models/, gemini/ or vertex_ai/) go to the Interactions API, everything else
+ * to the OpenAI Images API unchanged. geminiBaseUrl resolves from
+ * PI_IMAGEGEN_GEMINI_BASE_URL > config geminiBaseUrl > the configured baseUrl
+ * with its version mapped onto Google's (/v1 -> /v1beta) > Google's default.
+ * Gemini-only: --aspect-ratio, --thinking-level, --size 512|1K|2K|4K|8K;
+ * `response_format.background` is sent only when --background / --transparent
+ * is given explicitly (never at the top level, where `background` is the
+ * boolean async-job switch).
  *
  * Output contract (stdout): human summary first, then one marker line per
  * image at the very end — trailing placement survives shell-tool output
@@ -39,6 +57,31 @@ const DEFAULT_MODEL = "gpt-image-2.5-sunburst";
 // gpt-image-1.x and 2.5; gpt-image-2 accepts only auto/opaque (no transparent).
 const BACKGROUNDS = new Set(["transparent", "opaque", "auto"]);
 const DEFAULT_BACKGROUND = "auto";
+// GPT Image 2.6 planning effort. Optional with no default: unset leaves the
+// field out of the request so gpt-image-2.5 / 2.0 and older gateways never
+// receive a parameter they may reject.
+const COMPLEXITIES = new Set(["low", "medium", "high"]);
+const COMPLEXITY_ERROR = "complexity must be one of low|medium|high";
+// --- Google Gemini / Nano Banana channel (Interactions API) ---
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const GEMINI_API_REVISION = "2026-05-20";
+// gemini-nano-banana-3, gemini-3.1-flash-image, gemini-2.5-flash-image, ... with
+// or without the models/ (Google AI Studio), gemini/ or vertex_ai/ (LiteLLM
+// routing) prefixes.
+const GEMINI_MODEL_ID = /^(?:(?:models|gemini|vertex_ai)\/)?gemini-/i;
+const ASPECT_RATIOS = new Set(["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"]);
+const ASPECT_RATIO_ERROR =
+	"aspect-ratio must be one of 1:1|3:2|2:3|3:4|4:3|4:5|5:4|9:16|16:9|21:9|1:4|4:1|1:8|8:1";
+const THINKING_LEVELS = new Set(["minimal", "medium", "high"]);
+const THINKING_LEVEL_ERROR = "thinking-level must be one of minimal|medium|high";
+// response_format.image_size resolution tiers (`auto`, the default, omits the field).
+const GEMINI_IMAGE_SIZE_TIERS = new Map([
+	["512", "512"],
+	["1k", "1K"],
+	["2k", "2K"],
+	["4k", "4K"],
+	["8k", "8K"],
+]);
 const MAX_EDIT_IMAGES = 16; // OpenAI GPT image models accept up to 16 reference images per edit
 const MAX_OUTPUT_IMAGES = 10;
 const DEFAULT_TIMEOUT_SEC = 300;
@@ -104,6 +147,85 @@ function resolveEnvRef(value) {
 	return m ? (process.env[m[1]] ?? "") : value;
 }
 
+/**
+ * Validates an enumerated flag value (--complexity / --aspect-ratio /
+ * --thinking-level): trimmed, normalized, must be in `spec.allowed` (an empty
+ * value is rejected, like `--background`).
+ */
+function parseChoice(value, spec) {
+	const normalized = spec.normalize(value.trim());
+	if (!spec.allowed.has(normalized)) fail(`${spec.error} (got \`${normalized}\`)`);
+	return normalized;
+}
+
+/**
+ * Resolves an enumerated value from the env var / config file, where it is
+ * optional: null, undefined, empty and whitespace-only all mean "unset"
+ * (undefined, so the request omits the field). Non-string values and values
+ * outside `spec.allowed` fail fast.
+ */
+function optionalChoice(value, spec) {
+	if (value == null) return undefined;
+	if (typeof value !== "string") fail(`${spec.error} (got \`${JSON.stringify(value)}\`)`);
+	return value.trim() ? parseChoice(value, spec) : undefined;
+}
+
+const COMPLEXITY = { allowed: COMPLEXITIES, error: COMPLEXITY_ERROR, normalize: (value) => value.toLowerCase() };
+const ASPECT_RATIO = { allowed: ASPECT_RATIOS, error: ASPECT_RATIO_ERROR, normalize: (value) => value };
+const THINKING_LEVEL = { allowed: THINKING_LEVELS, error: THINKING_LEVEL_ERROR, normalize: (value) => value.toLowerCase() };
+
+/** A config-file secret: `$VAR` / `${VAR}` references resolved; non-strings and empty results count as unset. */
+function configSecret(value) {
+	if (typeof value !== "string") return "";
+	return resolveEnvRef(value.trim()).trim();
+}
+
+/** Whether a model id is served by the Interactions API rather than the OpenAI Images API. */
+function isGeminiModel(modelId) {
+	return GEMINI_MODEL_ID.test(modelId);
+}
+
+/**
+ * Interactions API `model` field: only the `models/` prefix is dropped; an
+ * explicit `gemini/...` or `vertex_ai/...` prefix is kept for gateways (e.g.
+ * LiteLLM) that route on it.
+ */
+function geminiModelId(modelId) {
+	return modelId.replace(/^models\//i, "");
+}
+
+/**
+ * Base URL of the Interactions API. `geminiBaseUrl` (PI_IMAGEGEN_GEMINI_BASE_URL
+ * / config geminiBaseUrl) wins outright; otherwise an explicitly configured
+ * OpenAI `baseUrl` is reused with its version segment mapped onto Google's —
+ * /v1beta and /v1beta1 kept, /v1 -> /v1beta, anything else + /v1beta — so one
+ * gateway serves both protocols; with neither configured, Google's default.
+ * Trailing slashes are stripped.
+ */
+function resolveGeminiBaseUrl(geminiBaseUrl, configuredBaseUrl) {
+	const explicit = geminiBaseUrl.trim().replace(/\/+$/, "");
+	if (explicit) return explicit;
+	const base = configuredBaseUrl.trim().replace(/\/+$/, "");
+	if (!base) return DEFAULT_GEMINI_BASE_URL;
+	if (/\/v1beta1?$/.test(base)) return base;
+	return /\/v1$/.test(base) ? base.replace(/\/v1$/, "/v1beta") : `${base}/v1beta`;
+}
+
+/**
+ * `--size` for Gemini image models → response_format.image_size: `auto` (the
+ * default) omits the field, 512|1K|2K|4K|8K are normalized resolution tiers,
+ * and a custom WIDTHxHEIGHT is normalized to a lowercase `x`.
+ */
+function parseGeminiSize(size) {
+	const value = size.trim();
+	if (/^auto$/i.test(value)) return undefined;
+	const tier = GEMINI_IMAGE_SIZE_TIERS.get(value.toLowerCase());
+	if (tier) return tier;
+	const pixels = /^(\d+)[xX](\d+)$/.exec(value);
+	if (pixels && Number(pixels[1]) > 0 && Number(pixels[2]) > 0) return `${Number(pixels[1])}x${Number(pixels[2])}`;
+	fail(`--size must be auto, a resolution tier (512|1K|2K|4K|8K) or WIDTHxHEIGHT for Gemini image models (got \`${value}\`)`);
+}
+
 function loadConfig(overrides) {
 	const settings = readSettings();
 	const str = (envVar, key, fallback) => {
@@ -124,18 +246,59 @@ function loadConfig(overrides) {
 	if (!BACKGROUNDS.has(background)) {
 		fail(`background must be one of transparent|opaque|auto (got \`${background}\`)`);
 	}
+	// Enumerated fields (--complexity / --aspect-ratio / --thinking-level) are
+	// optional everywhere: empty / whitespace-only env or config values count as
+	// unset (like background, unlike str()). The config value is validated even
+	// when a flag or env var overrides it — a broken config file should be
+	// reported, not masked by a per-invocation override.
+	const choice = (flag, envVar, key, spec) => {
+		const fromConfig = optionalChoice(settings[key], spec);
+		return overrides[flag] || optionalChoice(process.env[envVar], spec) || fromConfig;
+	};
+	const baseUrl = (overrides.baseUrl || str("PI_IMAGEGEN_BASE_URL", "baseUrl", DEFAULT_BASE_URL)).replace(/\/+$/, "");
+	// The baseUrl the user actually configured (flag / env / config), for
+	// deriving geminiBaseUrl; empty when everything fell back to the OpenAI default.
+	const configuredBaseUrl =
+		overrides.baseUrl ||
+		process.env.PI_IMAGEGEN_BASE_URL?.trim() ||
+		(typeof settings.baseUrl === "string" && settings.baseUrl.trim() ? settings.baseUrl.trim() : "");
+	const configBackground = typeof fromSettings === "string" ? fromSettings.trim().toLowerCase() : "";
 	return {
-		baseUrl: (overrides.baseUrl || str("PI_IMAGEGEN_BASE_URL", "baseUrl", DEFAULT_BASE_URL)).replace(/\/+$/, ""),
+		baseUrl,
 		model: overrides.model || str("PI_IMAGEGEN_MODEL", "model", DEFAULT_MODEL),
 		size: overrides.size || str("PI_IMAGEGEN_SIZE", "size", "auto"),
 		quality: overrides.quality || str("PI_IMAGEGEN_QUALITY", "quality", "auto"),
 		background,
+		complexity: choice("complexity", "PI_IMAGEGEN_COMPLEXITY", "complexity", COMPLEXITY),
+		aspectRatio: choice("aspectRatio", "PI_IMAGEGEN_ASPECT_RATIO", "aspectRatio", ASPECT_RATIO),
+		thinkingLevel: choice("thinkingLevel", "PI_IMAGEGEN_THINKING_LEVEL", "thinkingLevel", THINKING_LEVEL),
 		apiKey: (
 			process.env.PI_IMAGEGEN_API_KEY ||
 			(typeof settings.apiKey === "string" ? resolveEnvRef(settings.apiKey.trim()) : "") ||
 			process.env.OPENAI_API_KEY ||
 			""
 		).trim(),
+		geminiBaseUrl: resolveGeminiBaseUrl(
+			process.env.PI_IMAGEGEN_GEMINI_BASE_URL?.trim() ||
+				(typeof settings.geminiBaseUrl === "string" ? settings.geminiBaseUrl : ""),
+			configuredBaseUrl,
+		),
+		geminiApiKey: (
+			process.env.PI_IMAGEGEN_GEMINI_API_KEY?.trim() ||
+			configSecret(settings.geminiApiKey) ||
+			process.env.PI_IMAGEGEN_API_KEY?.trim() ||
+			configSecret(settings.apiKey) ||
+			process.env.GEMINI_API_KEY?.trim() ||
+			process.env.GOOGLE_API_KEY?.trim() ||
+			""
+		),
+		// Interactions API `response_format.background`: sent only when the
+		// background was explicitly requested (flag / env var / a non-auto config
+		// value). The GPT-oriented config default "auto" is omitted because
+		// several Nano Banana / flash-image models reject the field.
+		geminiBackground:
+			(overrides.background || process.env.PI_IMAGEGEN_BACKGROUND?.trim() || "").toLowerCase() ||
+			(configBackground && configBackground !== "auto" ? configBackground : undefined),
 	};
 }
 
@@ -314,6 +477,23 @@ function editsForm(fields, images) {
 // Images API
 // =============================================================================
 
+/** `HTTP <status> — <the server's error message or raw body>` for a non-2xx JSON response. */
+async function httpErrorMessage(response) {
+	let message = `HTTP ${response.status}`;
+	try {
+		const text = await response.text();
+		try {
+			const parsed = JSON.parse(text);
+			message += ` — ${String(parsed?.error?.message ?? text).slice(0, 500)}`;
+		} catch {
+			if (text) message += ` — ${text.slice(0, 500)}`;
+		}
+	} catch {
+		// status-only error
+	}
+	return message;
+}
+
 async function callImagesApi(cfg, endpoint, body, signal) {
 	// `body` is a plain object for JSON endpoints, or a FormData (multipart)
 	// for /images/edits — fetch sets the multipart boundary itself, so the
@@ -334,19 +514,7 @@ async function callImagesApi(cfg, endpoint, body, signal) {
 		fail(`request failed — ${err instanceof Error ? err.message : String(err)}`);
 	}
 	if (!response.ok) {
-		let message = `HTTP ${response.status}`;
-		try {
-			const text = await response.text();
-			try {
-				const parsed = JSON.parse(text);
-				message += ` — ${String(parsed?.error?.message ?? text).slice(0, 500)}`;
-			} catch {
-				if (text) message += ` — ${text.slice(0, 500)}`;
-			}
-		} catch {
-			// status-only error
-		}
-		fail(`image request failed (${message})`);
+		fail(`image request failed (${await httpErrorMessage(response)})`);
 	}
 	let json;
 	try {
@@ -387,10 +555,153 @@ async function extractImageDatum(item, fallbackMime, signal) {
 }
 
 // =============================================================================
+// Interactions API (Google Gemini / Nano Banana image models)
+// =============================================================================
+
+/**
+ * Interactions API request body. Reference images come first as inline base64
+ * image blocks and the instructions last as a text block. `response_format`
+ * and `generation_config` are present only when they carry a value, so the
+ * default request stays minimal. The image background never goes to the top
+ * level, where `background` is the boolean async-job switch.
+ */
+function interactionsBody(cfg, prompt, references, imageSize) {
+	const imageFormat = {
+		...(cfg.aspectRatio ? { aspect_ratio: cfg.aspectRatio } : {}),
+		...(imageSize ? { image_size: imageSize } : {}),
+		...(cfg.geminiBackground ? { background: cfg.geminiBackground } : {}),
+	};
+	return {
+		model: geminiModelId(cfg.model),
+		input: [
+			...references.map((img) => ({ type: "image", mime_type: img.mimeType, data: img.bytes.toString("base64") })),
+			{ type: "text", text: prompt },
+		],
+		...(Object.keys(imageFormat).length > 0 ? { response_format: { type: "image", ...imageFormat } } : {}),
+		...(cfg.thinkingLevel ? { generation_config: { thinking_level: cfg.thinkingLevel } } : {}),
+	};
+}
+
+/**
+ * POST {geminiBaseUrl}/interactions, pinned to Api-Revision 2026-05-20.
+ * Authentication is the x-goog-api-key header — no bearer token.
+ */
+async function callInteractionsApi(cfg, body, signal) {
+	let response;
+	try {
+		response = await fetch(`${cfg.geminiBaseUrl}/interactions`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-goog-api-key": cfg.geminiApiKey,
+				"Api-Revision": GEMINI_API_REVISION,
+			},
+			body: JSON.stringify(body),
+			signal,
+		});
+	} catch (err) {
+		if (signal?.aborted) fail(`request aborted or timed out after ${cfg.timeoutSec}s`);
+		fail(`request failed — ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (!response.ok) {
+		fail(`image request failed (${await httpErrorMessage(response)})`);
+	}
+	let json;
+	try {
+		json = await response.json();
+	} catch (err) {
+		fail(`failed to decode response — ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (json?.status === "failed" || json?.status === "error" || json?.error?.message) {
+		const detail =
+			json?.error?.message ??
+			(typeof json?.error === "string" ? json.error : json?.error != null ? JSON.stringify(json.error) : "no error details");
+		fail(`Gemini interaction failed (status ${json?.status ?? "error"}) — ${String(detail).slice(0, 500)}`);
+	}
+	return json;
+}
+
+/**
+ * Image blocks of an Interactions API response: only `model_output` steps
+ * count (`thought` steps may embed previews); `outputs` is the fallback when
+ * no step carried an image. The core shape is a base64 `data` field; a data:
+ * URL and the mimeType spelling are tolerated.
+ */
+function extractInteractionImages(json) {
+	const images = [];
+	const push = (block) => {
+		if (block?.type !== "image" || typeof block.data !== "string" || !block.data) return;
+		let data = block.data;
+		let mimeType = block.mime_type || block.mimeType || "image/png";
+		const dataUrl = /^data:([^;]+);base64,(.+)$/s.exec(data);
+		if (dataUrl) {
+			mimeType = dataUrl[1];
+			data = dataUrl[2];
+		}
+		images.push({ data, mimeType });
+	};
+	for (const step of Array.isArray(json?.steps) ? json.steps : []) {
+		if (step?.type !== "model_output") continue;
+		for (const block of Array.isArray(step.content) ? step.content : []) push(block);
+	}
+	if (images.length === 0) {
+		for (const block of Array.isArray(json?.outputs) ? json.outputs : []) push(block);
+	}
+	return images;
+}
+
+/** Text blocks the model returned in model_output (or fallback outputs) — appended to the no-image error for diagnosis. */
+function interactionText(json) {
+	const texts = [];
+	for (const step of Array.isArray(json?.steps) ? json.steps : []) {
+		if (step?.type !== "model_output") continue;
+		for (const block of Array.isArray(step?.content) ? step.content : []) {
+			if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+		}
+	}
+	if (texts.length === 0) {
+		for (const block of Array.isArray(json?.outputs) ? json.outputs : []) {
+			if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+		}
+	}
+	return texts.join(" ");
+}
+
+/**
+ * Gemini channel: the --n requests run concurrently against the Interactions
+ * API and their images are saved in order. Every request settles before the
+ * outcome is decided, so a failure is reported once and no request is left
+ * keeping the process alive after it.
+ */
+async function runInteractions(cfg, opts, references, imageSize, signal) {
+	const body = interactionsBody(cfg, opts.prompt, references, imageSize);
+	const results = await Promise.allSettled(
+		Array.from({ length: opts.n ?? 1 }, () => callInteractionsApi(cfg, body, signal)),
+	);
+	const failed = results.find((result) => result.status === "rejected");
+	if (failed) throw failed.reason;
+	const saved = [];
+	for (const { value: json } of results) {
+		const images = extractInteractionImages(json);
+		if (images.length === 0) {
+			const text = interactionText(json);
+			fail(
+				`response contained no image data (status ${json?.status ?? "unknown"}${text ? `; model text: ${text.slice(0, 300)}` : ""})`,
+			);
+		}
+		for (const { data, mimeType } of images) {
+			saved.push({ filePath: saveBase64(data, mimeType), outputPath: undefined });
+		}
+	}
+	return saved;
+}
+
+// =============================================================================
 // CLI
 // =============================================================================
 
-const USAGE = `imagegen — generate or edit images via the OpenAI Images API
+const USAGE = `imagegen — generate or edit images via the OpenAI Images API, or
+via the Google Interactions API for Gemini / Nano Banana image models
 
 One invocation submits exactly ONE generation request (one prompt + one
 option set). Arrays of generation specs are intentionally not supported —
@@ -410,7 +721,9 @@ Options:
                          instructions to apply. Required.
   --background <mode>    Background mode: transparent|opaque|auto (default
                          auto, matching codex; also settable via config file
-                         or PI_IMAGEGEN_BACKGROUND).
+                         or PI_IMAGEGEN_BACKGROUND). Gemini models: sent only
+                         when given explicitly — the config default auto is
+                         omitted, as several Nano Banana models reject it.
   --transparent          Shortcut for --background transparent.
   --image <path>         Local image path to edit; repeat up to 16 times
                          (the API limit for gpt-image models).
@@ -418,9 +731,32 @@ Options:
                          (1-16); requires PI_SESSION_FILE (set inside pi's shell).
   --n <count>            Request multiple images from this one generation
                          (1-10, default 1). Every returned image is saved.
-  --model <id>           One-off model override (default from config).
-  --size <WxH|auto>      One-off size override.
-  --quality <lvl>        One-off quality override (low|medium|high|auto).
+                         Gemini models: sent as <count> parallel requests.
+  --model <id>           One-off model override (default from config). Gemini /
+                         Nano Banana ids (gemini-*, optionally prefixed with
+                         models/, gemini/ or vertex_ai/) are routed to the
+                         Google Interactions API automatically.
+  --size <WxH|auto>      One-off size override. GPT Image 2.5 / 2.6
+                         Sunburst/Flare also accept a custom WIDTHxHEIGHT.
+                         Gemini models: auto (default, omitted), a resolution
+                         tier 512|1K|2K|4K|8K, or a custom WIDTHxHEIGHT
+                         (not together with --aspect-ratio).
+  --quality <lvl>        One-off quality override (OpenAI models only):
+                         low|medium|high|xhigh|max|auto (xhigh/max need GPT
+                         Image 2.5 / 2.6 Sunburst/Flare).
+  --complexity <level>   Planning effort for GPT Image 2.6 (OpenAI models
+                         only): low|medium|high. Unset by default — the field
+                         is left out of the request — and also settable via
+                         PI_IMAGEGEN_COMPLEXITY or the config file.
+  --aspect-ratio <ratio> Gemini models only: 1:1|3:2|2:3|3:4|4:3|4:5|5:4|
+                         9:16|16:9|21:9|1:4|4:1|1:8|8:1. Unset by default;
+                         also settable via PI_IMAGEGEN_ASPECT_RATIO or the
+                         config file.
+  --thinking-level <level>
+                         Gemini models only: minimal|medium|high. Unset by
+                         default — the field is left out of the request — and
+                         also settable via PI_IMAGEGEN_THINKING_LEVEL or the
+                         config file.
   -o, --output <path>    Additionally copy the result(s) to this path: a file
                          path for a single image, or a directory (created if
                          missing) when multiple images come back. Overwrites
@@ -431,8 +767,14 @@ Options:
   -h, --help             Show this help.
 
 Config: ~/.pi/agent/${CONFIG_FILENAME} (baseUrl / apiKey / model / size /
-quality / background) with PI_IMAGEGEN_* env overrides; apiKey falls back to
-OPENAI_API_KEY.
+quality / background / complexity / geminiBaseUrl / geminiApiKey /
+aspectRatio / thinkingLevel) with PI_IMAGEGEN_* env overrides. apiKey falls
+back to OPENAI_API_KEY; geminiApiKey falls back to PI_IMAGEGEN_GEMINI_API_KEY >
+geminiApiKey > PI_IMAGEGEN_API_KEY / apiKey > GEMINI_API_KEY > GOOGLE_API_KEY.
+geminiBaseUrl: PI_IMAGEGEN_GEMINI_BASE_URL > geminiBaseUrl > the configured
+baseUrl with /v1 -> /v1beta > ${DEFAULT_GEMINI_BASE_URL}.
+Gemini requests go to POST {geminiBaseUrl}/interactions
+(Api-Revision ${GEMINI_API_REVISION}).
 
 Output: a summary line, then one "PI_IMAGEGEN_FILE <path>" marker line per
 returned image (the pi-model-images extension injects those images back into
@@ -515,6 +857,16 @@ function parseArgs(argv) {
 			case "--quality":
 				opts.overrides.quality = next(arg);
 				break;
+			case "--complexity":
+				// Repeating the flag is last-wins (like --model/--size).
+				opts.overrides.complexity = parseChoice(next(arg), COMPLEXITY);
+				break;
+			case "--aspect-ratio":
+				opts.overrides.aspectRatio = parseChoice(next(arg), ASPECT_RATIO);
+				break;
+			case "--thinking-level":
+				opts.overrides.thinkingLevel = parseChoice(next(arg), THINKING_LEVEL);
+				break;
 			case "--timeout": {
 				const raw = next(arg);
 				const n = Number(raw);
@@ -549,52 +901,62 @@ async function main() {
 
 	const cfg = loadConfig(opts.overrides);
 	cfg.timeoutSec = TIMEOUT_SEC;
-	if (!cfg.apiKey) {
-		fail(`no API key configured — set apiKey in ~/.pi/agent/${CONFIG_FILENAME} (or PI_IMAGEGEN_API_KEY / OPENAI_API_KEY)`);
-	}
-
-	const base = {
-		prompt: opts.prompt,
-		background: cfg.background,
-		model: cfg.model,
-		quality: cfg.quality,
-		size: cfg.size,
-		// Only sent when explicitly requested so the default request shape stays
-		// identical to the former tool / codex.
-		...(opts.n != null ? { n: opts.n } : {}),
-	};
-
-	let endpoint = "/images/generations";
-	let body = { ...base };
-	if (images.length > 0) {
-		const cwd = process.cwd();
-		endpoint = "/images/edits";
-		body = editsForm(
-			base,
-			images.map((p) => readImageFile(p, cwd)),
-		);
-	} else if (lastImages != null) {
-		const sessionFile = process.env.PI_SESSION_FILE;
-		if (!sessionFile) {
-			fail("--last-images requires PI_SESSION_FILE; run inside pi's shell tool, or pass explicit paths with --image");
+	// Model routing: gemini-* ids take the Interactions API, everything else the
+	// OpenAI Images API (whose request shape is left exactly as before).
+	const gemini = isGeminiModel(cfg.model);
+	checkProtocolFlags(gemini, opts.overrides);
+	let imageSize;
+	if (gemini) {
+		imageSize = parseGeminiSize(cfg.size);
+		// The Google API takes either an aspect ratio or explicit pixel dimensions.
+		if (cfg.aspectRatio && imageSize?.includes("x")) {
+			fail(
+				"--aspect-ratio cannot be combined with a custom WIDTHxHEIGHT --size on Gemini image models (the Google API treats them as mutually exclusive); pass a resolution tier (512|1K|2K|4K|8K) instead",
+			);
 		}
-		endpoint = "/images/edits";
-		body = editsForm(
-			base,
-			collectRecentImages(lastImages, sessionFile).map((img) => ({
-				bytes: Buffer.from(img.data, "base64"),
-				mimeType: img.mimeType,
-			})),
+	}
+	if (gemini ? !cfg.geminiApiKey : !cfg.apiKey) {
+		fail(
+			gemini
+				? `no Gemini API key configured — set geminiApiKey or apiKey in ~/.pi/agent/${CONFIG_FILENAME} (or PI_IMAGEGEN_GEMINI_API_KEY / PI_IMAGEGEN_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY)`
+				: `no API key configured — set apiKey in ~/.pi/agent/${CONFIG_FILENAME} (or PI_IMAGEGEN_API_KEY / OPENAI_API_KEY)`,
 		);
 	}
+	const references = readReferences(images, lastImages);
 
 	const signal = AbortSignal.timeout(TIMEOUT_SEC * 1000);
-	const json = await callImagesApi(cfg, endpoint, body, signal);
-	const fallbackMime = mimeFromOutputFormat(json?.output_format);
-	const saved = [];
-	for (const item of json.data) {
-		const { data, mimeType } = await extractImageDatum(item, fallbackMime, signal);
-		saved.push({ filePath: saveBase64(data, mimeType), outputPath: undefined });
+	let saved;
+	if (gemini) {
+		saved = await runInteractions(cfg, opts, references, imageSize, signal);
+	} else {
+		const base = {
+			prompt: opts.prompt,
+			background: cfg.background,
+			model: cfg.model,
+			quality: cfg.quality,
+			size: cfg.size,
+			// Only sent when explicitly requested so the default request shape stays
+			// identical to the former tool / codex.
+			...(opts.n != null ? { n: opts.n } : {}),
+			// A conditional spread (not `complexity: undefined`) so the key is absent
+			// from the multipart form as well as the JSON body.
+			...(cfg.complexity != null ? { complexity: cfg.complexity } : {}),
+		};
+
+		let endpoint = "/images/generations";
+		let body = { ...base };
+		if (references.length > 0) {
+			endpoint = "/images/edits";
+			body = editsForm(base, references);
+		}
+
+		const json = await callImagesApi(cfg, endpoint, body, signal);
+		const fallbackMime = mimeFromOutputFormat(json?.output_format);
+		saved = [];
+		for (const item of json.data) {
+			const { data, mimeType } = await extractImageDatum(item, fallbackMime, signal);
+			saved.push({ filePath: saveBase64(data, mimeType), outputPath: undefined });
+		}
 	}
 
 	if (typeof opts.output === "string" && opts.output.trim()) {
@@ -620,6 +982,53 @@ async function main() {
 
 /** Copy problems collected by copyToOutput; printed as warnings before the marker lines. */
 const copyWarnings = [];
+
+/**
+ * Flags of the other protocol passed explicitly on the command line are a
+ * mistake (e.g. a leftover `--quality` on a Gemini invocation) and fail fast
+ * with the counterpart to use. Config file / env values meant for the other
+ * protocol are ignored instead, so `--model gemini-...` switches channels
+ * without touching a GPT-oriented config file.
+ */
+function checkProtocolFlags(gemini, overrides) {
+	if (gemini) {
+		if (overrides.quality != null) {
+			fail("--quality applies to OpenAI image models only; for Gemini image models use --size (512|1K|2K|4K|8K) or --thinking-level");
+		}
+		if (overrides.complexity != null) {
+			fail("--complexity applies to OpenAI image models only; for Gemini image models use --thinking-level minimal|medium|high");
+		}
+		return;
+	}
+	if (overrides.aspectRatio != null) {
+		fail("--aspect-ratio applies to Gemini image models only (e.g. --model gemini-nano-banana-3)");
+	}
+	if (overrides.thinkingLevel != null) {
+		fail("--thinking-level applies to Gemini image models only (e.g. --model gemini-nano-banana-3)");
+	}
+}
+
+/**
+ * Reference images for an edit, as raw bytes: --image paths (resolved against
+ * the cwd) or the last N conversation images. Empty for text-to-image.
+ */
+function readReferences(images, lastImages) {
+	if (images.length > 0) {
+		const cwd = process.cwd();
+		return images.map((p) => readImageFile(p, cwd));
+	}
+	if (lastImages != null) {
+		const sessionFile = process.env.PI_SESSION_FILE;
+		if (!sessionFile) {
+			fail("--last-images requires PI_SESSION_FILE; run inside pi's shell tool, or pass explicit paths with --image");
+		}
+		return collectRecentImages(lastImages, sessionFile).map((img) => ({
+			bytes: Buffer.from(img.data, "base64"),
+			mimeType: img.mimeType,
+		}));
+	}
+	return [];
+}
 
 /**
  * Copies saved images to the user-requested --output path. Single image: the
@@ -685,3 +1094,8 @@ main().catch((err) => {
 	console.error(`imagegen: ${err instanceof Error ? err.message : String(err)}`);
 	process.exitCode = 1;
 });
+
+// Pure helpers exported for the test suite. main() still runs on import (the
+// CLI is a script first), so tests import it with `--help` as argv, which
+// exits 0 before anything else happens.
+export { extractInteractionImages, geminiModelId, isGeminiModel, parseGeminiSize, resolveGeminiBaseUrl };

@@ -6,9 +6,11 @@ Image-generation support for [pi](https://github.com/earendil-works/pi) coding a
 
 Models that generate images natively (responses `image_generation_call`, OpenRouter-style `delta.images`, data-URI emitters) ship image bytes in protocol fields that pi's stock parsers drop — you never see the picture. This package fixes the whole pipeline **without adding providers, switching models, or registering any tools**:
 
-1. **imagegen CLI + skill (v0.2, replaces the former registered `imagegen` tool)** — a zero-dependency Node CLI (`skills/imagegen/scripts/imagegen.mjs`) that calls the OpenAI Images API directly (`POST {base}/images/generations` for new images, `POST {base}/images/edits` for edits). It is distributed as a pi skill: the model sees only a one-line skill description in its system prompt (loaded on demand), and invokes the CLI through the ordinary bash tool — keeping the tool list lean. Works with **any** model and provider — `openai-responses`, `openai-completions`, even `anthropic-messages` — because it never depends on the chat protocol. Supports:
+1. **imagegen CLI + skill (v0.2, replaces the former registered `imagegen` tool)** — a zero-dependency Node CLI (`skills/imagegen/scripts/imagegen.mjs`) that calls the OpenAI Images API directly (`POST {base}/images/generations` for new images, `POST {base}/images/edits` for edits), and Google Gemini / Nano Banana image models natively through the Google Interactions API (`POST {geminiBaseUrl}/interactions`, `Api-Revision: 2026-05-20`) — the channel is picked automatically from the model id. It is distributed as a pi skill: the model sees only a one-line skill description in its system prompt (loaded on demand), and invokes the CLI through the ordinary bash tool — keeping the tool list lean. Works with **any** model and provider — `openai-responses`, `openai-completions`, even `anthropic-messages` — because it never depends on the chat protocol. Supports:
    - text-to-image generation (`--prompt`)
    - background control (`--background transparent|opaque|auto`, default `auto` matching codex; `--transparent` shorthand)
+   - GPT Image 2.6 planning effort (`--complexity low|medium|high`; omitted from the request unless set)
+   - Google Gemini / Nano Banana models (`gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, `gemini-2.5-flash-image`, … — a `models/`, `gemini/` or `vertex_ai/` prefix is accepted): aspect ratio (`--aspect-ratio`, 14 ratios), resolution tiers (`--size 512|1K|2K|4K|8K` or custom `WIDTHxHEIGHT`), thinking budget (`--thinking-level minimal|medium|high`), transparent background on Nano Banana 3, and image-to-image through the same `--image` / `--last-images` flags
    - editing local images (`--image`, repeatable, up to 16 — the OpenAI API limit for gpt-image models)
    - editing recent conversation images with no local path (`--last-images N`, up to 16 — reads the current session via `PI_SESSION_FILE`)
    - requesting several images from one generation (`--n`, 1-10; every returned image is saved and marked)
@@ -48,7 +50,7 @@ pi install git:github.com/hao3039032/pi-model-images
 
 ## imagegen CLI configuration
 
-The CLI talks to the OpenAI Images API on its own, configured in its own dedicated config file `~/.pi/agent/pi-model-images.json` (the same convention as pi-plan-mode's `pi-plan-mode.json` and pi-web-access's `web-search.json`; the agent dir honors `PI_CODING_AGENT_DIR`):
+The CLI talks to the OpenAI Images API on its own — and to the Google Interactions API for Gemini models — configured in its own dedicated config file `~/.pi/agent/pi-model-images.json` (the same convention as pi-plan-mode's `pi-plan-mode.json` and pi-web-access's `web-search.json`; the agent dir honors `PI_CODING_AGENT_DIR`):
 
 ```json
 {
@@ -64,15 +66,22 @@ The CLI talks to the OpenAI Images API on its own, configured in its own dedicat
 | Field | Default | Description |
 |---|---|---|
 | `apiKey` | `OPENAI_API_KEY` env | API key (required). Supports pi's `$ENV_VAR` / `${ENV_VAR}` reference convention |
-| `baseUrl` | `https://api.openai.com/v1` | Base URL of the Images API (any OpenAI-compatible gateway works) |
-| `model` | `gpt-image-2.5-sunburst` | Image model (any Images API model id; use `gpt-image-1` for older deployments) |
-| `size` | `auto` | `1024x1024` / `1536x1024` / `1024x1536` / `auto` |
-| `quality` | `auto` | `low` / `medium` / `high` / `auto` |
-| `background` | `auto` | `transparent` / `opaque` / `auto` (codex sends `auto`; `gpt-image-2` accepts only `auto`/`opaque`, while `gpt-image-1.x` and `gpt-image-2.5` accept all three) |
+| `baseUrl` | `https://api.openai.com/v1` | Base URL of the Images API (any OpenAI-compatible gateway works). Also the fallback for `geminiBaseUrl` — see below |
+| `model` | `gpt-image-2.5-sunburst` | Image model (any Images API model id; use `gpt-image-1` for older deployments). Any `gemini-*` id (optionally prefixed with `models/`, `gemini/` or `vertex_ai/`) is routed to the Google Interactions API instead |
+| `size` | `auto` | `1024x1024` / `1536x1024` / `1024x1536` / `auto`, or a custom `WIDTHxHEIGHT` on GPT Image 2.5 / 2.6 Sunburst & Flare (multiples of 16, max 3840, aspect ratio 1:3–3:1). Gemini models: `auto`, a resolution tier `512` / `1K` / `2K` / `4K` / `8K`, or a custom `WIDTHxHEIGHT` (not together with `aspectRatio`) |
+| `quality` | `auto` | `low` / `medium` / `high` / `auto`; GPT Image 2.5 / 2.6 Sunburst & Flare also accept `xhigh` / `max` (standard PNG/JPEG/WebP output only — not with a transparent background). OpenAI models only — ignored for Gemini models |
+| `background` | `auto` | `transparent` / `opaque` / `auto` (codex sends `auto`; `gpt-image-2` accepts only `auto`/`opaque`, while `gpt-image-1.x` and `gpt-image-2.5` accept all three). Gemini models: sent only when the flag / env var is given explicitly or the value is not `auto` — several Nano Banana models reject the field |
+| `complexity` | omitted | `low` / `medium` / `high` — GPT Image 2.6 planning effort, independent of `quality`, no extra cost. Not sent when unset (older models do not accept it). OpenAI models only — ignored for Gemini models |
+| `geminiBaseUrl` | derived | Base URL of the Google Interactions API: `PI_IMAGEGEN_GEMINI_BASE_URL` > this field > the configured `baseUrl` with its version mapped onto Google's (`/v1` → `/v1beta`, `/v1beta` / `/v1beta1` kept, anything else gets `/v1beta` appended, so one LiteLLM / gateway base serves both channels) > `https://generativelanguage.googleapis.com/v1beta`. Requests go to `POST {geminiBaseUrl}/interactions` |
+| `geminiApiKey` | derived | Google API key: `PI_IMAGEGEN_GEMINI_API_KEY` > this field (`$VAR` references supported) > `PI_IMAGEGEN_API_KEY` / `apiKey` > `GEMINI_API_KEY` > `GOOGLE_API_KEY` |
+| `aspectRatio` | omitted | Gemini models only: `1:1` / `3:2` / `2:3` / `3:4` / `4:3` / `4:5` / `5:4` / `9:16` / `16:9` / `21:9` / `1:4` / `4:1` / `1:8` / `8:1`. Not sent when unset; ignored for OpenAI models |
+| `thinkingLevel` | omitted | Gemini models only: `minimal` / `medium` / `high` (maps onto `generation_config.thinking_level`). Not sent when unset; ignored for OpenAI models |
 
-Every field can be overridden per-invocation with environment variables: `PI_IMAGEGEN_API_KEY`, `PI_IMAGEGEN_BASE_URL`, `PI_IMAGEGEN_MODEL`, `PI_IMAGEGEN_SIZE`, `PI_IMAGEGEN_QUALITY`, `PI_IMAGEGEN_BACKGROUND` (CLI flag > env > config file > default; `apiKey` additionally falls back to `OPENAI_API_KEY`). The file is re-read on every CLI call, so edits apply immediately.
+Every field can be overridden per-invocation with environment variables: `PI_IMAGEGEN_API_KEY`, `PI_IMAGEGEN_BASE_URL`, `PI_IMAGEGEN_MODEL`, `PI_IMAGEGEN_SIZE`, `PI_IMAGEGEN_QUALITY`, `PI_IMAGEGEN_BACKGROUND`, `PI_IMAGEGEN_COMPLEXITY`, `PI_IMAGEGEN_GEMINI_BASE_URL`, `PI_IMAGEGEN_GEMINI_API_KEY`, `PI_IMAGEGEN_ASPECT_RATIO`, `PI_IMAGEGEN_THINKING_LEVEL` (CLI flag > env > config file > default; `apiKey` additionally falls back to `OPENAI_API_KEY`). The file is re-read on every CLI call, so edits apply immediately.
 
-Request shape follows codex: `{"prompt", "background": "transparent"|"opaque"|"auto", "model", "quality", "size"}` as JSON against `/images/generations`. Edits (`/images/edits`) use the standard OpenAI multipart/form-data contract — scalar fields plus one `image[]` file part per reference image — instead of a JSON body, which gateways commonly re-encode (e.g. as `application/x-www-form-urlencoded`) on the upstream hop, where it gets rejected. Requires Node ≥ 18 (bundled with the skill; pi's runtime already satisfies this).
+Request shape follows codex: `{"prompt", "background": "transparent"|"opaque"|"auto", "model", "quality", "size"}` as JSON against `/images/generations`, plus `"complexity"` only when it is set. Edits (`/images/edits`) use the standard OpenAI multipart/form-data contract — scalar fields plus one `image[]` file part per reference image — instead of a JSON body, which gateways commonly re-encode (e.g. as `application/x-www-form-urlencoded`) on the upstream hop, where it gets rejected. Requires Node ≥ 18 (bundled with the skill; pi's runtime already satisfies this).
+
+Gemini models use the Google Interactions API instead: `POST {geminiBaseUrl}/interactions` with the `x-goog-api-key` header and `Api-Revision: 2026-05-20`, body `{"model", "input": [{"type": "image", "mime_type", "data"}…, {"type": "text", "text"}]}` (reference images as inline base64 blocks, edits included — always JSON, never multipart) plus `response_format: {"type": "image", "aspect_ratio", "image_size", "background"}` and `generation_config: {"thinking_level"}` only for the options that are set. Images are read from the `model_output` steps of the response (`outputs` is the fallback), `--n` runs that many parallel requests, and the OpenAI-only `quality` / `complexity` never cross over (explicit `--quality` / `--complexity` flags on a Gemini model fail fast, as do `--aspect-ratio` / `--thinking-level` on an OpenAI model).
 
 ## The skill
 
