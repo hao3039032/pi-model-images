@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- **Google Gemini / Nano Banana native channel (`POST {geminiBaseUrl}/interactions`, `Api-Revision: 2026-05-20`).** Any `gemini-*` model id (optionally prefixed with `models/`, `gemini/`, or `vertex_ai/`, e.g. `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`) routes automatically to the Google Interactions API while OpenAI models stay on `/images/generations` and `/images/edits` unchanged.
+  - `geminiBaseUrl` resolves from `PI_IMAGEGEN_GEMINI_BASE_URL` > config `geminiBaseUrl` > configured `baseUrl` with `/v1` mapped to `/v1beta` (`/v1beta`/`/v1beta1` preserved) > Google's default, so a single LiteLLM or compatible gateway serves both channels without extra config.
+  - `geminiApiKey` resolves from `PI_IMAGEGEN_GEMINI_API_KEY` > config `geminiApiKey` > `PI_IMAGEGEN_API_KEY` / config `apiKey` > `GEMINI_API_KEY` > `GOOGLE_API_KEY`, sent via `x-goog-api-key`.
+  - New Gemini flags & config/env fields: `--aspect-ratio` (14 ratios, `PI_IMAGEGEN_ASPECT_RATIO`), `--thinking-level minimal|medium|high` (`PI_IMAGEGEN_THINKING_LEVEL`), `--size` resolution tiers (`512`/`1K`/`2K`/`4K`/`8K`) or custom `WIDTHxHEIGHT`, `--transparent`/`--background` mapped to `response_format.background` only when explicitly requested (omitting GPT's default `auto`), JSON inline-base64 edits via `--image`/`--last-images`, `--n` parallel fan-out, and `steps` parsing that skips `thought` previews with `outputs` fallback.
+  - Cross-protocol CLI flags fail fast (`--quality`/`--complexity` on Gemini; `--aspect-ratio`/`--thinking-level` on OpenAI; `--aspect-ratio` with custom `WIDTHxHEIGHT` on Gemini), while config values from the other protocol are ignored for seamless `--model` switching.
+- **GPT-Image-2.6 `complexity` control.** Added `--complexity low|medium|high` (`PI_IMAGEGEN_COMPLEXITY` / config `complexity`), omitted from the request when unset so older models and gateways never receive it, plus documentation for `quality` `xhigh`/`max` and custom `WIDTHxHEIGHT` sizes on GPT Image 2.5 / 2.6 Sunburst & Flare.
+
 ## [0.3.0] - 2026-11-16
 
 ### Fixed
