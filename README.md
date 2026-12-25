@@ -14,7 +14,8 @@ Models that generate images natively (responses `image_generation_call`, OpenRou
    - editing local images (`--image`, repeatable, up to 16 — the OpenAI API limit for gpt-image models)
    - editing recent conversation images with no local path (`--last-images N`, up to 16 — reads the current session via `PI_SESSION_FILE`)
    - requesting several images from one generation (`--n`, 1-10; every returned image is saved and marked)
-   - copying the result to a user-requested path (`--output`/`-o`; the canonical content-addressed copy stays in `~/.pi/images/`)
+   - copying the result to a user-requested path (`--output`/`-o`; the canonical content-addressed copy stays in the image dir)
+   - a configurable, persistent image directory (`imageDir` in the config file or `PI_IMAGEGEN_IMAGE_DIR`, default `~/.pi/images/`; `~`, `$VAR` / `${VAR}` and relative paths are expanded — there is no `--image-dir` flag, `-o / --output` is the per-call "also copy it over here" on top)
    - one-off `--model/--size/--quality` overrides and `--timeout`
 
    One invocation submits exactly one generation request — arrays of generation specs are intentionally not supported; run the CLI once per prompt (or orchestrate repeated calls, e.g. via codemode).
@@ -29,7 +30,7 @@ Models that generate images natively (responses `image_generation_call`, OpenRou
 4. **Inline display** — CLI-generated images are injected into tool results as `ImageContent` blocks that pi renders inline; stream-captured images are delivered as display-only custom messages rendered via pi-tui's `Image` component. The image bytes stay out of the text transcript.
 5. **Context sanitizer** — outgoing requests replace `![image](file://…)` with `[image]` so upstream models never receive dead local links.
 
-Images are saved to `~/.pi/images/` (content-addressed). Sessions render in both kitty/iterm2 terminals and [pi-agent-desktop](https://github.com/abcwyc/pi-agent-desktop) (whose web UI proxies `file://` markdown images through `/api/files`).
+Images are saved to the configured image directory — `imageDir` in the config file, overridden by `PI_IMAGEGEN_IMAGE_DIR`, default `~/.pi/images/` (content-addressed). The default directory stays whitelisted after a custom `imageDir` is configured, so sessions recorded before the change still display, sanitize and feed `--last-images`. Sessions render in both kitty/iterm2 terminals and [pi-agent-desktop](https://github.com/abcwyc/pi-agent-desktop) (whose web UI proxies `file://` markdown images through `/api/files`).
 
 ### Desktop result presentation
 
@@ -59,7 +60,8 @@ The CLI talks to the OpenAI Images API on its own — and to the Google Interact
 	"model": "gpt-image-2.6-sunburst",
 	"size": "auto",
 	"quality": "auto",
-	"background": "auto"
+	"background": "auto",
+	"imageDir": "~/.pi/images"
 }
 ```
 
@@ -76,8 +78,9 @@ The CLI talks to the OpenAI Images API on its own — and to the Google Interact
 | `geminiApiKey` | derived | Google API key: `PI_IMAGEGEN_GEMINI_API_KEY` > this field (`$VAR` references supported) > `PI_IMAGEGEN_API_KEY` / `apiKey` > `GEMINI_API_KEY` > `GOOGLE_API_KEY` |
 | `aspectRatio` | omitted | Gemini models only: `1:1` / `3:2` / `2:3` / `3:4` / `4:3` / `4:5` / `5:4` / `9:16` / `16:9` / `21:9` / `1:4` / `4:1` / `1:8` / `8:1`. Not sent when unset; ignored for OpenAI models |
 | `thinkingLevel` | omitted | Gemini models only: `minimal` / `medium` / `high` (maps onto `generation_config.thinking_level`). Not sent when unset; ignored for OpenAI models |
+| `imageDir` | `~/.pi/images` | Where generated images are saved (created if missing): `PI_IMAGEGEN_IMAGE_DIR` > this field > the default. `~`, `$VAR` / `${VAR}` references and relative paths (resolved against the process cwd) are expanded; empty values count as unset. Read on every save — by the CLI and by the extension alike — so editing it needs no restart. Must be a string: the CLI fails fast on any other type (even when the env var is set), the extension reports it and keeps the default. The default `~/.pi/images` stays whitelisted for display, context sanitizing and `--last-images`, so earlier sessions keep working. `-o / --output` is separate: a per-call extra copy of one result |
 
-Every field can be overridden per-invocation with environment variables: `PI_IMAGEGEN_API_KEY`, `PI_IMAGEGEN_BASE_URL`, `PI_IMAGEGEN_MODEL`, `PI_IMAGEGEN_SIZE`, `PI_IMAGEGEN_QUALITY`, `PI_IMAGEGEN_BACKGROUND`, `PI_IMAGEGEN_COMPLEXITY`, `PI_IMAGEGEN_GEMINI_BASE_URL`, `PI_IMAGEGEN_GEMINI_API_KEY`, `PI_IMAGEGEN_ASPECT_RATIO`, `PI_IMAGEGEN_THINKING_LEVEL` (CLI flag > env > config file > default; `apiKey` additionally falls back to `OPENAI_API_KEY`). The file is re-read on every CLI call, so edits apply immediately.
+Every field can be overridden per-invocation with environment variables: `PI_IMAGEGEN_API_KEY`, `PI_IMAGEGEN_BASE_URL`, `PI_IMAGEGEN_MODEL`, `PI_IMAGEGEN_SIZE`, `PI_IMAGEGEN_QUALITY`, `PI_IMAGEGEN_BACKGROUND`, `PI_IMAGEGEN_COMPLEXITY`, `PI_IMAGEGEN_GEMINI_BASE_URL`, `PI_IMAGEGEN_GEMINI_API_KEY`, `PI_IMAGEGEN_ASPECT_RATIO`, `PI_IMAGEGEN_THINKING_LEVEL`, `PI_IMAGEGEN_IMAGE_DIR` (CLI flag > env > config file > default; `apiKey` additionally falls back to `OPENAI_API_KEY`). The file is re-read on every CLI call, so edits apply immediately.
 
 Request shape follows codex: `{"prompt", "background": "transparent"|"opaque"|"auto", "model", "quality", "size"}` as JSON against `/images/generations`, plus `"complexity"` only when it is set. Edits (`/images/edits`) use the standard OpenAI multipart/form-data contract — scalar fields plus one `image[]` file part per reference image — instead of a JSON body, which gateways commonly re-encode (e.g. as `application/x-www-form-urlencoded`) on the upstream hop, where it gets rejected. Requires Node ≥ 18 (bundled with the skill; pi's runtime already satisfies this).
 

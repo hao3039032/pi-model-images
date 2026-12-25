@@ -10,10 +10,14 @@
  * Configuration is identical to the former tool:
  *   ~/.pi/agent/pi-model-images.json  (agent dir honors PI_CODING_AGENT_DIR)
  *     { "baseUrl", "apiKey", "model", "size", "quality", "background", "complexity",
- *       "geminiBaseUrl", "geminiApiKey", "aspectRatio", "thinkingLevel" }
+ *       "geminiBaseUrl", "geminiApiKey", "aspectRatio", "thinkingLevel", "imageDir" }
  * with PI_IMAGEGEN_* env overrides (env > file > default; apiKey falls back
  * to OPENAI_API_KEY, geminiApiKey to apiKey / GEMINI_API_KEY / GOOGLE_API_KEY;
  * "$VAR"/"${VAR}" env references are resolved).
+ * `imageDir` (where generated images are saved; PI_IMAGEGEN_IMAGE_DIR > config
+ * imageDir > ~/.pi/images) takes `~`, `$VAR` / `${VAR}` and relative paths —
+ * there is deliberately no --image-dir flag; `-o / --output` is the per-call
+ * "also copy the result over here" on top of the canonical copy in imageDir.
  * `complexity` (GPT Image 2.6 planning effort: low|medium|high) is optional and
  * left out of the request when unset, so older models / gateways never see it.
  * `quality` additionally accepts xhigh|max and `size` a custom WIDTHxHEIGHT on
@@ -33,7 +37,7 @@
  * image at the very end — trailing placement survives shell-tool output
  * truncation:
  *
- *   PI_IMAGEGEN_FILE /home/<user>/.pi/images/<sha1-16>.png
+ *   PI_IMAGEGEN_FILE <imageDir>/<sha1-16>.png      (imageDir: ~/.pi/images by default)
  *
  * The pi-model-images extension scans tool results for these markers and
  * injects the referenced images back into the conversation as image blocks
@@ -47,9 +51,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MARKER = "PI_IMAGEGEN_FILE";
-const IMG_DIR = path.join(os.homedir(), ".pi", "images");
 const CONFIG_FILENAME = "pi-model-images.json";
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_MODEL = "gpt-image-2.6-sunburst";
@@ -94,7 +98,9 @@ const MIME_BY_EXT = {
 	".webp": "image/webp",
 	".gif": "image/gif",
 };
-const FILE_URI_IMAGE_GLOBAL = /!\[[^\]]*\]\(file:\/\/(\/[^)\s]+)\)/g;
+// `![alt](file://…)` targets the extension writes (RFC 8089: percent-encoded, so they carry no whitespace or
+// raw `)`), captured whole for fileUriToLocalPath.
+const FILE_URI_IMAGE_GLOBAL = /!\[[^\]]*\]\((file:\/\/[^)\s]+)\)/g;
 const MAX_REF_IMAGE_BYTES = 50 * 1024 * 1024; // OpenAI's per-image limit for GPT image model reference images
 
 /**
@@ -129,6 +135,11 @@ function getAgentDir() {
 	return value;
 }
 
+/** `~/.pi/images` — the default image directory, evaluated per call like os.homedir() itself (never fixed at module load). */
+function defaultImageDir() {
+	return path.join(os.homedir(), ".pi", "images");
+}
+
 function readSettings() {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(path.join(getAgentDir(), CONFIG_FILENAME), "utf8"));
@@ -145,6 +156,40 @@ function readSettings() {
 function resolveEnvRef(value) {
 	const m = /^\$\{([^}]+)\}$/.exec(value) ?? /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(value);
 	return m ? (process.env[m[1]] ?? "") : value;
+}
+
+/**
+ * Expands a directory path from the config file / env: a leading `~` or `~/`
+ * (`~\\` on Windows) becomes the home directory, every `$VAR` / `${VAR}`
+ * occurrence is substituted from `env` (unset → empty), and the result is
+ * resolved against `cwd` so relative paths work. Returns an absolute path, or
+ * null when nothing is left after the expansion — a bare `$UNSET` must not
+ * silently land in the cwd.
+ */
+function expandPath(value, cwd = process.cwd(), env = process.env) {
+	let expanded = value.trim();
+	if (expanded === "~") expanded = os.homedir();
+	else if (expanded.startsWith("~/") || (process.platform === "win32" && expanded.startsWith("~\\"))) {
+		expanded = path.join(os.homedir(), expanded.slice(2));
+	}
+	expanded = expanded.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, braced, plain) => env[braced ?? plain] ?? "");
+	return expanded.trim() ? path.resolve(cwd, expanded) : null;
+}
+
+/**
+ * Resolves imageDir: PI_IMAGEGEN_IMAGE_DIR > config imageDir > ~/.pi/images.
+ * Non-string config values fail fast — even when the env var would override
+ * them, so a broken config file is reported rather than masked. Every string
+ * goes through expandPath; empty / whitespace-only values count as unset, and
+ * a value that expands to nothing (e.g. `$UNSET`) falls back to the default.
+ */
+function resolveImageDir(envValue, configValue, cwd = process.cwd(), env = process.env) {
+	if (configValue != null && typeof configValue !== "string") {
+		fail(`imageDir must be a string (got \`${JSON.stringify(configValue)}\`)`);
+	}
+	const raw = [envValue, configValue].find((value) => typeof value === "string" && value.trim());
+	const expanded = raw === undefined ? null : expandPath(raw, cwd, env);
+	return expanded ?? defaultImageDir();
 }
 
 /**
@@ -266,6 +311,7 @@ function loadConfig(overrides) {
 	return {
 		baseUrl,
 		model: overrides.model || str("PI_IMAGEGEN_MODEL", "model", DEFAULT_MODEL),
+		imageDir: resolveImageDir(process.env.PI_IMAGEGEN_IMAGE_DIR, settings.imageDir),
 		size: overrides.size || str("PI_IMAGEGEN_SIZE", "size", "auto"),
 		quality: overrides.quality || str("PI_IMAGEGEN_QUALITY", "quality", "auto"),
 		background,
@@ -324,11 +370,12 @@ function mimeFromFilePath(filePath) {
 	return MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-function saveBase64(b64, mimeType) {
+/** Writes the image to `<imageDir>/<sha1-16>.<ext>` (directory created recursively) and returns the path. */
+function saveBase64(b64, mimeType, imageDir) {
 	const ext = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : mimeType === "image/gif" ? "gif" : "png";
 	const name = `${createHash("sha1").update(b64).digest("hex").slice(0, 16)}.${ext}`;
-	fs.mkdirSync(IMG_DIR, { recursive: true });
-	const filePath = path.join(IMG_DIR, name);
+	fs.mkdirSync(imageDir, { recursive: true });
+	const filePath = path.join(imageDir, name);
 	fs.writeFileSync(filePath, Buffer.from(b64, "base64"));
 	return filePath;
 }
@@ -407,12 +454,89 @@ function readSessionBranch(sessionFile) {
 	return branch; // newest-first
 }
 
+/** Whether an absolute path lies inside `dir`; Windows paths compare case-insensitively, like the filesystem itself. */
+function isInsideDir(filePath, dir) {
+	const root = path.resolve(dir);
+	const base = root.endsWith(path.sep) ? root : root + path.sep;
+	return process.platform === "win32" ? filePath.toLowerCase().startsWith(base.toLowerCase()) : filePath.startsWith(base);
+}
+
+/**
+ * Whether this Node's `fileURLToPath` honors `{ windows: true }` (added in
+ * Node 22.13 / 23). Node 18 / 20 ignore the option and decode with the host
+ * OS's rules, so a Windows URL decoded on a POSIX host needs the manual
+ * fallback there.
+ */
+const FILE_URL_TO_PATH_WINDOWS_OPTION = process.platform === "win32" || (() => {
+	try {
+		return fileURLToPath("file:///C:/probe.png", { windows: true }) === "C:\\probe.png";
+	} catch {
+		return false;
+	}
+})();
+
+/**
+ * Windows decode of an RFC 8089 file URL without `fileURLToPath`'s `windows`
+ * option: percent-decoded UTF-8 path, encoded separators rejected; a
+ * drive-letter root (`file:///C:/x` → `C:\x`) or a UNC host
+ * (`file://server/share/x` → `\\server\share\x`), anything else is null.
+ */
+function windowsFileUrlToPath(uri) {
+	let url;
+	try {
+		url = new URL(uri);
+	} catch {
+		return null;
+	}
+	if (url.protocol !== "file:" || /%(?:2f|5c)/i.test(url.pathname)) return null;
+	let pathname;
+	try {
+		pathname = decodeURIComponent(url.pathname).replace(/\//g, "\\");
+	} catch {
+		return null;
+	}
+	if (url.host) return `\\\\${url.host}${pathname}`;
+	return /^[A-Za-z]:\\/.test(pathname.slice(1)) ? pathname.slice(1) : null;
+}
+
+/**
+ * Local path of a `![…](file://…)` target, or null when it is not a file URL
+ * for `platform` (the host by default; tests pass `"win32"`). Standard URLs
+ * — percent-encoded spaces, parentheses and non-ASCII, Windows drive letters
+ * and UNC shares — decode through `fileURLToPath`. On Windows the historical
+ * `file://C:\…` spelling, written before the links were normalized, is
+ * accepted as a fallback: it carries the raw path, so it is returned verbatim
+ * (the caller normalizes and whitelists it).
+ */
+function fileUriToLocalPath(uri, platform = process.platform) {
+	if (typeof uri !== "string" || !uri.startsWith("file://")) return null;
+	const windows = platform === "win32";
+	const foreignWindows = windows && process.platform !== "win32";
+	let decoded;
+	if (foreignWindows && !FILE_URL_TO_PATH_WINDOWS_OPTION) {
+		decoded = windowsFileUrlToPath(uri);
+	} else {
+		try {
+			decoded = foreignWindows ? fileURLToPath(uri, { windows: true }) : fileURLToPath(uri);
+		} catch {
+			decoded = null;
+		}
+	}
+	if (decoded !== null) return decoded;
+	const legacy = windows ? /^file:\/\/([A-Za-z]:\\.+)$/.exec(uri) : null;
+	return legacy ? legacy[1] : null;
+}
+
 /**
  * Newest-first scan for conversation images — image blocks in
- * user/assistant/toolResult messages plus file:// markdown saved by this
- * package (restricted to IMG_DIR). Mirrors the former tool's collectRecentImages.
+ * user/assistant/toolResult messages plus the `![…](file:///…)` markdown the
+ * extension writes for images it saved (decoded, normalized and restricted to
+ * the configured imageDir plus the default ~/.pi/images, so sessions recorded
+ * before the directory was configured keep working). Mirrors the former
+ * tool's collectRecentImages.
  */
-function collectRecentImages(count, sessionFile) {
+function collectRecentImages(count, sessionFile, imageDir = defaultImageDir()) {
+	const allowedDirs = [imageDir, defaultImageDir()];
 	const collected = [];
 	const seen = new Set();
 	const push = (data, mimeType) => {
@@ -433,8 +557,10 @@ function collectRecentImages(count, sessionFile) {
 			} else if (block?.type === "text" && typeof block.text === "string" && block.text.includes("](file://")) {
 				const matches = [...block.text.matchAll(FILE_URI_IMAGE_GLOBAL)];
 				for (let k = matches.length - 1; k >= 0 && collected.length < count; k--) {
-					const filePath = matches[k][1];
-					if (!filePath.startsWith(IMG_DIR + path.sep)) continue; // only package-saved images
+					const local = fileUriToLocalPath(matches[k][1]);
+					if (!local) continue;
+					const filePath = path.resolve(local);
+					if (!allowedDirs.some((dir) => isInsideDir(filePath, dir))) continue; // only package-saved images
 					const mimeType = mimeFromFilePath(filePath);
 					if (!mimeType) continue;
 					try {
@@ -690,7 +816,7 @@ async function runInteractions(cfg, opts, references, imageSize, signal) {
 			);
 		}
 		for (const { data, mimeType } of images) {
-			saved.push({ filePath: saveBase64(data, mimeType), outputPath: undefined });
+			saved.push({ filePath: saveBase64(data, mimeType, cfg.imageDir), outputPath: undefined });
 		}
 	}
 	return saved;
@@ -761,18 +887,25 @@ Options:
                          path for a single image, or a directory (created if
                          missing) when multiple images come back. Overwrites
                          an existing file at the target path. The canonical
-                         copy always stays in ~/.pi/images so inline display and
-                         --last-images keep working.
+                         copy always stays in the image dir (imageDir, default
+                         ~/.pi/images) so inline display and --last-images keep
+                         working. --output is the per-call "also put it here";
+                         imageDir is where generated images live (there is no
+                         --image-dir flag).
   --timeout <seconds>    Request timeout (default ${DEFAULT_TIMEOUT_SEC}).
   -h, --help             Show this help.
 
 Config: ~/.pi/agent/${CONFIG_FILENAME} (baseUrl / apiKey / model / size /
 quality / background / complexity / geminiBaseUrl / geminiApiKey /
-aspectRatio / thinkingLevel) with PI_IMAGEGEN_* env overrides. apiKey falls
-back to OPENAI_API_KEY; geminiApiKey falls back to PI_IMAGEGEN_GEMINI_API_KEY >
+aspectRatio / thinkingLevel / imageDir) with PI_IMAGEGEN_* env overrides.
+apiKey falls back to OPENAI_API_KEY; geminiApiKey falls back to PI_IMAGEGEN_GEMINI_API_KEY >
 geminiApiKey > PI_IMAGEGEN_API_KEY / apiKey > GEMINI_API_KEY > GOOGLE_API_KEY.
 geminiBaseUrl: PI_IMAGEGEN_GEMINI_BASE_URL > geminiBaseUrl > the configured
 baseUrl with /v1 -> /v1beta > ${DEFAULT_GEMINI_BASE_URL}.
+imageDir: PI_IMAGEGEN_IMAGE_DIR > config imageDir > ~/.pi/images — where
+ generated images are saved (created if missing). \`~\`, $VAR / \${VAR} and
+ relative paths (against the cwd) are expanded; empty values count as unset.
+ The extension resolves the same sources on every save, so edits apply at once.
 Gemini requests go to POST {geminiBaseUrl}/interactions
 (Api-Revision ${GEMINI_API_REVISION}).
 
@@ -922,7 +1055,7 @@ async function main() {
 				: `no API key configured — set apiKey in ~/.pi/agent/${CONFIG_FILENAME} (or PI_IMAGEGEN_API_KEY / OPENAI_API_KEY)`,
 		);
 	}
-	const references = readReferences(images, lastImages);
+	const references = readReferences(images, lastImages, cfg.imageDir);
 
 	const signal = AbortSignal.timeout(TIMEOUT_SEC * 1000);
 	let saved;
@@ -955,7 +1088,7 @@ async function main() {
 		saved = [];
 		for (const item of json.data) {
 			const { data, mimeType } = await extractImageDatum(item, fallbackMime, signal);
-			saved.push({ filePath: saveBase64(data, mimeType), outputPath: undefined });
+			saved.push({ filePath: saveBase64(data, mimeType, cfg.imageDir), outputPath: undefined });
 		}
 	}
 
@@ -974,9 +1107,9 @@ async function main() {
 		console.error(`imagegen: warning: ${message}`);
 		console.log(`Warning: ${message}`);
 	}
-	// Markers reference the canonical ~/.pi/images copies only — the extension
-	// catcher whitelists that directory, and mixing in --output paths would
-	// inject the same image twice.
+	// Markers reference the canonical image-dir copies only — the extension
+	// catcher whitelists that directory (plus the default ~/.pi/images), and
+	// mixing in --output paths would inject the same image twice.
 	for (const s of saved) console.log(`${MARKER} ${s.filePath}`);
 }
 
@@ -1012,7 +1145,7 @@ function checkProtocolFlags(gemini, overrides) {
  * Reference images for an edit, as raw bytes: --image paths (resolved against
  * the cwd) or the last N conversation images. Empty for text-to-image.
  */
-function readReferences(images, lastImages) {
+function readReferences(images, lastImages, imageDir) {
 	if (images.length > 0) {
 		const cwd = process.cwd();
 		return images.map((p) => readImageFile(p, cwd));
@@ -1022,7 +1155,7 @@ function readReferences(images, lastImages) {
 		if (!sessionFile) {
 			fail("--last-images requires PI_SESSION_FILE; run inside pi's shell tool, or pass explicit paths with --image");
 		}
-		return collectRecentImages(lastImages, sessionFile).map((img) => ({
+		return collectRecentImages(lastImages, sessionFile, imageDir).map((img) => ({
 			bytes: Buffer.from(img.data, "base64"),
 			mimeType: img.mimeType,
 		}));
@@ -1035,14 +1168,22 @@ function readReferences(images, lastImages) {
  * path may be a file (created, parents auto-created) or an existing/trailing-
  * slash directory. Multiple images: the path must be a directory (created if
  * missing); pointing at an existing file only warns. Existing files at the
- * targets are overwritten. Copy problems never abort the run: the generation
- * already succeeded and the canonical ~/.pi/images files exist, so they are
- * collected into copyWarnings (stderr + stdout "Warning:" lines before the
- * markers) instead of discarding the marker lines.
+ * targets are overwritten; a target that is the canonical file itself (an
+ * --output resolving to a previous marker's path, e.g. to "save" it in place)
+ * is skipped silently instead of copied onto itself. Copy problems never
+ * abort the run: the generation already succeeded and the canonical image-dir
+ * files exist, so they are collected into copyWarnings (stderr + stdout
+ * "Warning:" lines before the markers) instead of discarding the marker lines.
  */
 function copyToOutput(saved, rawOutput) {
 	const outPath = path.resolve(rawOutput.trim());
 	const base = path.basename(saved[0].filePath);
+	const copy = (s, target) => {
+		if (samePath(s.filePath, target)) return;
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.copyFileSync(s.filePath, target);
+		s.outputPath = target;
+	};
 	if (saved.length === 1) {
 		let target = outPath;
 		let isDir = false;
@@ -1054,13 +1195,10 @@ function copyToOutput(saved, rawOutput) {
 		const wantsDir = isDir || /[\\/]$/.test(rawOutput.trim());
 		if (wantsDir) target = path.join(outPath, base);
 		try {
-			fs.mkdirSync(path.dirname(target), { recursive: true });
-			fs.copyFileSync(saved[0].filePath, target);
+			copy(saved[0], target);
 		} catch (err) {
 			copyWarnings.push(`--output copy to \`${target}\` failed — ${err instanceof Error ? err.message : String(err)}`);
-			return;
 		}
-		saved[0].outputPath = target;
 		return;
 	}
 	let isFile = false;
@@ -1075,14 +1213,17 @@ function copyToOutput(saved, rawOutput) {
 	}
 	try {
 		fs.mkdirSync(outPath, { recursive: true });
-		for (const s of saved) {
-			const target = path.join(outPath, path.basename(s.filePath));
-			fs.copyFileSync(s.filePath, target);
-			s.outputPath = target;
-		}
+		for (const s of saved) copy(s, path.join(outPath, path.basename(s.filePath)));
 	} catch (err) {
 		copyWarnings.push(`--output copy to \`${outPath}\` failed — ${err instanceof Error ? err.message : String(err)}`);
 	}
+}
+
+/** Whether two absolute paths denote the same location; Windows paths compare case-insensitively, like the filesystem itself. */
+function samePath(a, b) {
+	a = path.resolve(a);
+	b = path.resolve(b);
+	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 main().catch((err) => {
@@ -1098,4 +1239,4 @@ main().catch((err) => {
 // Pure helpers exported for the test suite. main() still runs on import (the
 // CLI is a script first), so tests import it with `--help` as argv, which
 // exits 0 before anything else happens.
-export { extractInteractionImages, geminiModelId, isGeminiModel, parseGeminiSize, resolveGeminiBaseUrl };
+export { expandPath, extractInteractionImages, fileUriToLocalPath, geminiModelId, isGeminiModel, parseGeminiSize, resolveGeminiBaseUrl, resolveImageDir };

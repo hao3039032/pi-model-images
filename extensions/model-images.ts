@@ -43,7 +43,8 @@
  * providers): `![image](file://…)` becomes `[image]` so upstream models never
  * receive dead local links.
  *
- * Images live in ~/.pi/images/ (content-addressed). Works alongside
+ * Images live in the configured image directory (`imageDir` / PI_IMAGEGEN_IMAGE_DIR,
+ * default ~/.pi/images; content-addressed — see image-dir.mjs). Works alongside
  * pi-agent-desktop, whose web UI renders the file:// markdown via its
  * /api/files proxy (session-referenced paths are allowed).
  */
@@ -64,11 +65,11 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { formatImageMarkdown, stripImageMarkdown } from "./image-markdown.mjs";
+import { allowedImageDirs, isInsideAllowedImageDir, resolveImageDir } from "./image-dir.mjs";
 import { appendGeneratedImages } from "./image-output.mjs";
 import { withProviderCompat } from "./provider-compat.mjs";
 
-const IMG_DIR = path.join(os.homedir(), ".pi", "images");
-const IMG_MARKDOWN = /!\[image\]\(file:\/\/[^)]*\.pi\/images\/[^)]+\)/g;
 const DATA_URI_IMAGE = /!\[([^\]]*)\]\((data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)/g;
 const BARE_DATA_URI = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{512,}/g;
 
@@ -112,10 +113,12 @@ const notifiedHashes = new Set<string>();
 function saveBase64(b64: string, mimeType: string): SavedImage {
 	const ext = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : mimeType === "image/gif" ? "gif" : "png";
 	const name = `${crypto.createHash("sha1").update(b64).digest("hex").slice(0, 16)}.${ext}`;
-	fs.mkdirSync(IMG_DIR, { recursive: true });
-	const filePath = path.join(IMG_DIR, name);
+	// Resolved per save: PI_IMAGEGEN_IMAGE_DIR > config imageDir > ~/.pi/images.
+	const imageDir = resolveImageDir();
+	fs.mkdirSync(imageDir, { recursive: true });
+	const filePath = path.join(imageDir, name);
 	fs.writeFileSync(filePath, Buffer.from(b64, "base64"));
-	return { filePath, markdown: `![image](file://${filePath})`, details: { data: b64, mimeType, filePath } };
+	return { filePath, markdown: formatImageMarkdown(filePath), details: { data: b64, mimeType, filePath } };
 }
 
 function mimeFromOutputFormat(format: string): string {
@@ -155,7 +158,9 @@ function saveDataUrl(url: string): SavedImage | null {
  * enters the conversation so follow-up edits can target it), and session
  * persistence (the CLI's own `--last-images` scan finds these blocks later).
  *
- * Validation is strict: paths must resolve under IMG_DIR, exist, and map to a
+ * Validation is strict: paths must resolve under an allowed image directory
+ * (the configured imageDir plus the default ~/.pi/images, so sessions recorded
+ * before the directory was configured keep working), exist, and map to a
  * known image extension; at most MAX_INJECT_IMAGES per result. The catcher is
  * a display/injection enhancement only — it never fails a tool result.
  *
@@ -188,6 +193,8 @@ function registerImagegenMarkerCatcher(pi: ExtensionAPI) {
 				if (block?.type === "text" && typeof block.text === "string") text += `\n${block.text}`;
 			}
 			if (!text.includes("PI_IMAGEGEN_FILE")) return; // fast path
+			// Read on demand (config file + env), only for results that carry a marker.
+			const allowed = allowedImageDirs();
 
 			const seen = new Set<string>();
 			const found: ImageDetails[] = [];
@@ -196,7 +203,7 @@ function registerImagegenMarkerCatcher(pi: ExtensionAPI) {
 				const filePath = path.resolve(match[1].trim());
 				if (seen.has(filePath)) continue;
 				seen.add(filePath);
-				if (!filePath.startsWith(IMG_DIR + path.sep)) continue; // only package-saved images
+				if (!isInsideAllowedImageDir(filePath, allowed)) continue; // only package-saved images
 				const mimeType = mimeFromFilePath(filePath);
 				if (!mimeType || !fs.existsSync(filePath)) continue;
 				found.push({ data: fs.readFileSync(filePath).toString("base64"), mimeType, filePath });
@@ -404,24 +411,39 @@ function makeCompletionsImageFetch(baseFetch: typeof globalThis.fetch): typeof g
 // Outgoing-context sanitization
 // =============================================================================
 
+/**
+ * Sanitizer for one outgoing payload / context. The allowed image dirs
+ * (configured imageDir + ~/.pi/images; reading the config file hits the disk)
+ * are resolved once, and only when a text block actually carries a `](file://`
+ * link — the common request has none and must not touch the disk.
+ */
+function imageLinkSanitizer() {
+	let allowed: string[] | undefined;
+	return (text: string): string => {
+		if (allowed === undefined) allowed = allowedImageDirs();
+		return stripImageMarkdown(text, allowed);
+	};
+}
+
 function stripImageMarkdownFromPayload(payload: unknown): unknown {
 	if (payload == null || typeof payload !== "object") return payload;
+	const strip = imageLinkSanitizer();
 	const body = payload as { input?: Array<Record<string, any>>; messages?: Array<Record<string, any>> };
 	const containers = [...(Array.isArray(body.input) ? body.input : []), ...(Array.isArray(body.messages) ? body.messages : [])];
 	for (const item of containers) {
 		if (item?.type === "message" && item.role === "assistant" && Array.isArray(item.content)) {
 			for (const part of item.content) {
 				if (typeof part?.text === "string" && part.text.includes("](file://")) {
-					part.text = part.text.replace(IMG_MARKDOWN, "[image]");
+					part.text = strip(part.text);
 				}
 			}
 		} else if (item?.role === "assistant") {
 			if (typeof item.content === "string" && item.content.includes("](file://")) {
-				item.content = item.content.replace(IMG_MARKDOWN, "[image]");
+				item.content = strip(item.content);
 			} else if (Array.isArray(item.content)) {
 				for (const part of item.content) {
 					const text = typeof part?.text === "string" ? part.text : undefined;
-					if (text?.includes("](file://")) part.text = text.replace(IMG_MARKDOWN, "[image]");
+					if (text?.includes("](file://")) part.text = strip(text);
 				}
 			}
 		}
@@ -503,7 +525,7 @@ export default function modelImagesExtension(pi: ExtensionAPI) {
 				if (!saved) return _m;
 				changed = true;
 				notifyImage?.(saved.details);
-				return `![${alt || "image"}](${saved.filePath.startsWith("/") ? `file://${saved.filePath}` : saved.filePath})`;
+				return formatImageMarkdown(saved.filePath, alt);
 			});
 			text = text.replace(BARE_DATA_URI, (uri: string) => {
 				const saved = saveDataUrl(uri);
@@ -520,11 +542,12 @@ export default function modelImagesExtension(pi: ExtensionAPI) {
 
 	// ---- Outgoing-context sanitizer (covers non-wrapped providers) ----
 	pi.on("context" as any, (event: any) => {
+		const strip = imageLinkSanitizer();
 		for (const message of event?.messages ?? []) {
 			if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
 			for (const block of message.content) {
 				if (block?.type === "text" && typeof block.text === "string" && block.text.includes("](file://")) {
-					block.text = block.text.replace(IMG_MARKDOWN, "[image]");
+					block.text = strip(block.text);
 				}
 			}
 		}

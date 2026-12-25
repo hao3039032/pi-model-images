@@ -5,7 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The CLI runs main() on import, so it can only be exercised as a subprocess
 // (its exported pure helpers are imported with `--help` as argv, see probe()).
@@ -576,7 +576,7 @@ test("geminiBaseUrl falls back to Google's default when no baseUrl is configured
 		return {
 			unconfigured: mod.resolveGeminiBaseUrl("", ""),
 			whitespaceGemini: mod.resolveGeminiBaseUrl("   ", ""),
-			v1: mod.resolveGeminiBaseUrl("", "https://ai-new-api.91prize.com/v1"),
+			v1: mod.resolveGeminiBaseUrl("", "https://gw.example.com/v1"),
 			v1TrailingSlash: mod.resolveGeminiBaseUrl("", "https://gw.example.com/v1/"),
 			v1beta: mod.resolveGeminiBaseUrl("", "https://gw.example.com/v1beta/"),
 			v1beta1: mod.resolveGeminiBaseUrl("", "https://gw.example.com/v1beta1"),
@@ -588,7 +588,7 @@ test("geminiBaseUrl falls back to Google's default when no baseUrl is configured
 	assert.deepEqual(cases, {
 		unconfigured: "https://generativelanguage.googleapis.com/v1beta",
 		whitespaceGemini: "https://generativelanguage.googleapis.com/v1beta",
-		v1: "https://ai-new-api.91prize.com/v1beta",
+		v1: "https://gw.example.com/v1beta",
 		v1TrailingSlash: "https://gw.example.com/v1beta",
 		v1beta: "https://gw.example.com/v1beta",
 		v1beta1: "https://gw.example.com/v1beta1",
@@ -888,6 +888,340 @@ test("--last-images sends the conversation images the same way", async () => {
 		]);
 	} finally {
 		fs.rmSync(sessionDir, { recursive: true, force: true });
+	}
+});
+
+// --- --last-images: the extension's normalized ![alt](file:///…) links ---
+
+/** The markdown the extension writes for a saved image (extensions/image-markdown.mjs): RFC 8089 with `(` / `)` encoded. */
+function imageMarkdown(filePath) {
+	return `![image](${pathToFileURL(filePath).href.replace(/\(/g, "%28").replace(/\)/g, "%29")})`;
+}
+
+test("fileUriToLocalPath decodes RFC 8089 file URLs (percent-encoded spaces, parentheses, non-ASCII; Windows drive letters and UNC shares) and rejects the rest", async () => {
+	const hostPath = path.join(os.tmpdir(), "John Doe (1)", ".pi", "images", "图片.png");
+	const hostUrl = pathToFileURL(hostPath).href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+	assert.match(hostUrl, /John%20Doe%20%281%29\/\.pi\/images\/%E5%9B%BE%E7%89%87\.png$/);
+	const cases = await probe(String.raw`
+		return {
+			host: mod.fileUriToLocalPath(${JSON.stringify(hostUrl)}),
+			winDrive: mod.fileUriToLocalPath("file:///C:/Users/John%20Doe%20%281%29/.pi/images/%E5%9B%BE%E7%89%87.png", "win32"),
+			winUnc: mod.fileUriToLocalPath("file://server/share/.pi/images/a.png", "win32"),
+			winLegacy: mod.fileUriToLocalPath("file://C:\\Users\\John Doe\\.pi\\images\\a.png", "win32"),
+			winEncodedSeparator: mod.fileUriToLocalPath("file:///C:/x/.pi/images/%2F..%2F..%2Fsecret.png", "win32"),
+			malformedPercent: mod.fileUriToLocalPath("file:///a%zz.png"),
+			notAFileUrl: mod.fileUriToLocalPath("https://example.com/a.png"),
+			relative: mod.fileUriToLocalPath("a.png"),
+			notAString: mod.fileUriToLocalPath(null),
+		};
+	`);
+	assert.deepEqual(cases, {
+		host: hostPath,
+		winDrive: "C:\\Users\\John Doe (1)\\.pi\\images\\图片.png",
+		winUnc: "\\\\server\\share\\.pi\\images\\a.png",
+		winLegacy: "C:\\Users\\John Doe\\.pi\\images\\a.png",
+		winEncodedSeparator: null,
+		malformedPercent: null,
+		notAFileUrl: null,
+		relative: null,
+		notAString: null,
+	});
+});
+
+test("--last-images decodes file:/// links under a HOME with spaces and parentheses, and still rejects images outside ~/.pi/images", async () => {
+	// HOME (USERPROFILE on Windows) carries a space and parentheses, so every
+	// path needs %20 / %28 / %29 in the link — the form the extension now writes.
+	const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-home-"));
+	const home = path.join(homeRoot, "John Doe (test)");
+	const imgDir = path.join(home, ".pi", "images");
+	fs.mkdirSync(imgDir, { recursive: true });
+	const inside = path.join(imgDir, "conversation.png");
+	const outside = path.join(home, "outside.webp");
+	fs.writeFileSync(inside, Buffer.from(TINY_PNG_B64, "base64"));
+	fs.writeFileSync(outside, Buffer.from(TINY_WEBP_B64, "base64"));
+	const link = imageMarkdown(inside);
+	assert.match(link, /^!\[image\]\(file:\/\/\/[^\s()]+\)$/);
+	assert.match(link, /\/John%20Doe%20%28test%29\/\.pi\/images\/conversation\.png\)$/);
+	const sessionFile = path.join(homeRoot, "session.jsonl");
+	fs.writeFileSync(
+		sessionFile,
+		`${JSON.stringify({
+			id: "m1",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: `Here you go.\n${link}\n${imageMarkdown(outside)}` }] },
+		})}\n`,
+	);
+	const env = { PI_SESSION_FILE: sessionFile, HOME: home, USERPROFILE: home };
+	try {
+		const { result, requests, sent } = await gemini({ args: ["--last-images", "1"], env });
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(requests[0].path, "/v1beta/interactions");
+		// The newest whitelisted image is the one inside ~/.pi/images; the newer outside.webp link was skipped.
+		assert.deepEqual(sent[0].input, [
+			{ type: "image", mime_type: "image/png", data: TINY_PNG_B64 },
+			{ type: "text", text: "a red square" },
+		]);
+
+		// Only that one image counts as a conversation image.
+		const two = await gemini({ args: ["--last-images", "2"], env });
+		assert.equal(two.result.code, 1);
+		assert.match(two.result.stderr, /requested the last 2 conversation images, but only 1 were available/);
+		assert.equal(two.requests.length, 0);
+	} finally {
+		fs.rmSync(homeRoot, { recursive: true, force: true });
+	}
+});
+
+// --- imageDir: PI_IMAGEGEN_IMAGE_DIR > config imageDir > ~/.pi/images (no --image-dir flag) ---
+
+test("--help documents imageDir / PI_IMAGEGEN_IMAGE_DIR, and --image-dir is not a flag", async () => {
+	const { code, stdout } = await runWithoutServer(["--help"]);
+	assert.equal(code, 0);
+	assert.match(stdout, /aspectRatio \/ thinkingLevel \/ imageDir\)/);
+	assert.match(stdout, /imageDir: PI_IMAGEGEN_IMAGE_DIR > config imageDir > ~\/\.pi\/images/);
+	assert.match(stdout, /-o, --output <path>/);
+	assert.match(stdout, /there is no\n\s+--image-dir flag/);
+
+	const unknown = await runWithoutServer(["--prompt", "a red square", "--image-dir", "/tmp/x"]);
+	assert.equal(unknown.code, 1);
+	assert.match(unknown.stderr, /unknown argument `--image-dir`/);
+});
+
+test("resolveImageDir / expandPath: default, config, env precedence, empty values, ~ / $VAR / relative expansion, non-string fail fast", async () => {
+	const cases = await probe(`
+		const os = await import("node:os");
+		const path = await import("node:path");
+		const home = os.homedir();
+		const cwd = path.join(home, "cwd");
+		const env = { IMG_ROOT: path.join(home, "from-env"), NESTED: "nested" };
+		const failed = (envValue, configValue) => {
+			try {
+				mod.resolveImageDir(envValue, configValue, cwd, env);
+				return null;
+			} catch (err) {
+				return err.exitCode;
+			}
+		};
+		return {
+			home,
+			defaults: mod.resolveImageDir(undefined, undefined, cwd, env),
+			emptyEnv: mod.resolveImageDir("", undefined, cwd, env),
+			whitespaceEnv: mod.resolveImageDir("   ", undefined, cwd, env),
+			whitespaceConfig: mod.resolveImageDir(undefined, "   ", cwd, env),
+			nullConfig: mod.resolveImageDir(undefined, null, cwd, env),
+			fromConfigRelative: mod.resolveImageDir(undefined, "cfg-images", cwd, env),
+			fromConfigHome: mod.resolveImageDir(undefined, "~/cfg-images", cwd, env),
+			fromConfigEnvRef: mod.resolveImageDir(undefined, "$IMG_ROOT/\${NESTED}", cwd, env),
+			emptyEnvFallsToConfig: mod.resolveImageDir("", "cfg-images", cwd, env),
+			envWins: mod.resolveImageDir("$IMG_ROOT/from-env-var", "cfg-images", cwd, env),
+			envHome: mod.resolveImageDir("~/from-env", undefined, cwd, env),
+			unsetEnvVarFallsToDefault: mod.resolveImageDir("$UNSET_IMAGE_VAR", "cfg-images", cwd, env),
+			expandTilde: mod.expandPath("~", cwd, env),
+			expandTildeSlash: mod.expandPath(" ~/x ", cwd, env),
+			expandEnvRefs: mod.expandPath("$IMG_ROOT/a/\${NESTED}/b", cwd, env),
+			expandRelative: mod.expandPath("rel/./x", cwd, env),
+			expandAbsolute: mod.expandPath(path.join(home, "abs", "x"), cwd, env),
+			expandUnset: mod.expandPath("$UNSET_IMAGE_VAR", cwd, env),
+			nonStringConfig: failed(undefined, 3),
+			nonStringConfigDespiteEnv: failed("/from-env", 3),
+			arrayConfig: failed(undefined, ["/x"]),
+		};
+	`);
+	const home = cases.home;
+	const cwd = path.join(home, "cwd");
+	delete cases.home;
+	assert.deepEqual(cases, {
+		defaults: path.join(home, ".pi", "images"),
+		emptyEnv: path.join(home, ".pi", "images"),
+		whitespaceEnv: path.join(home, ".pi", "images"),
+		whitespaceConfig: path.join(home, ".pi", "images"),
+		nullConfig: path.join(home, ".pi", "images"),
+		fromConfigRelative: path.join(cwd, "cfg-images"),
+		fromConfigHome: path.join(home, "cfg-images"),
+		fromConfigEnvRef: path.join(home, "from-env", "nested"),
+		emptyEnvFallsToConfig: path.join(cwd, "cfg-images"),
+		envWins: path.join(home, "from-env", "from-env-var"),
+		envHome: path.join(home, "from-env"),
+		unsetEnvVarFallsToDefault: path.join(home, ".pi", "images"),
+		expandTilde: home,
+		expandTildeSlash: path.join(home, "x"),
+		expandEnvRefs: path.join(home, "from-env", "a", "nested", "b"),
+		expandRelative: path.join(cwd, "rel", "x"),
+		expandAbsolute: path.join(home, "abs", "x"),
+		expandUnset: null,
+		nonStringConfig: 1,
+		nonStringConfigDespiteEnv: 1,
+		arrayConfig: 1,
+	});
+});
+
+test("a non-string config imageDir fails before any request, even when PI_IMAGEGEN_IMAGE_DIR is set", async () => {
+	for (const imageDir of [3, true, ["/x"], { dir: "/x" }]) {
+		const { code, stderr } = await runWithoutServer(["--prompt", "a red square"], { PI_IMAGEGEN_IMAGE_DIR: "/from-env" }, { imageDir });
+		assert.equal(code, 1, JSON.stringify(imageDir));
+		assert.match(stderr, /^imagegen: imageDir must be a string \(got `/);
+		assert.ok(stderr.includes(`imageDir must be a string (got \`${JSON.stringify(imageDir)}\`)`), stderr);
+	}
+	// null / empty / whitespace-only values are simply unset.
+	for (const imageDir of [null, "", "   "]) {
+		const { result } = await generate({ config: { imageDir } });
+		assert.equal(result.code, 0, `${JSON.stringify(imageDir)}: ${result.stderr}`);
+	}
+});
+
+test("a config imageDir (absolute, ~ or relative) becomes the save directory instead of ~/.pi/images", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-dir-"));
+	try {
+		for (const [imageDir, expectedDir] of [
+			[path.join(root, "John Doe (1)", "图片 gen"), path.join(root, "John Doe (1)", "图片 gen")],
+			["~/tilde-images", undefined], // <HOME>/tilde-images — HOME is the workspace, resolved inside inspect
+			["relative-images", undefined], // against the CLI's cwd, which is the workspace too
+		]) {
+			const { result, inspected } = await generate({
+				config: { imageDir },
+				// Runs before the workspace (also HOME) is deleted.
+				inspect: ({ dir, result: cli }) => ({
+					marker: markerFilePath(cli.stdout),
+					expected: expectedDir ?? path.join(dir, path.basename(imageDir)),
+					exists: fs.existsSync(markerFilePath(cli.stdout)),
+					defaultDirCreated: fs.existsSync(path.join(dir, ".pi", "images")),
+				}),
+			});
+			assert.equal(result.code, 0, result.stderr);
+			assert.equal(path.dirname(inspected.marker), inspected.expected, imageDir);
+			assert.match(inspected.marker, /\.[a-z]+$/);
+			assert.ok(inspected.exists, `expected the marked image to exist under ${inspected.expected}`);
+			assert.equal(inspected.defaultDirCreated, false, imageDir);
+		}
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PI_IMAGEGEN_IMAGE_DIR overrides the config imageDir; an empty one falls through to it", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-dir-"));
+	const fromConfig = path.join(root, "from-config");
+	const fromEnv = path.join(root, "from-env");
+	const dirOf = ({ result: cli }) => path.dirname(markerFilePath(cli.stdout));
+	try {
+		const both = await generate({ config: { imageDir: fromConfig }, env: { PI_IMAGEGEN_IMAGE_DIR: fromEnv }, inspect: dirOf });
+		assert.equal(both.result.code, 0, both.result.stderr);
+		assert.equal(both.inspected, fromEnv);
+		assert.equal(fs.existsSync(fromConfig), false);
+
+		const emptyEnv = await generate({ config: { imageDir: fromConfig }, env: { PI_IMAGEGEN_IMAGE_DIR: "   " }, inspect: dirOf });
+		assert.equal(emptyEnv.result.code, 0, emptyEnv.result.stderr);
+		assert.equal(emptyEnv.inspected, fromConfig);
+
+		// The env var expands ~ and $VAR like the config value; $VAR comes from the CLI's environment.
+		const expanded = await generate({
+			config: { imageDir: fromConfig },
+			env: { PI_IMAGEGEN_IMAGE_DIR: "$IMAGEGEN_TEST_ROOT/${IMAGEGEN_TEST_NAME}", IMAGEGEN_TEST_ROOT: root, IMAGEGEN_TEST_NAME: "expanded" },
+			inspect: dirOf,
+		});
+		assert.equal(expanded.result.code, 0, expanded.result.stderr);
+		assert.equal(expanded.inspected, path.join(root, "expanded"));
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the Gemini channel saves into the configured imageDir as well", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-dir-"));
+	const imageDir = path.join(root, "gemini-images");
+	try {
+		const { result, inspected } = await gemini({
+			config: { imageDir },
+			inspect: ({ result: cli }) => ({ marker: markerFilePath(cli.stdout), exists: fs.existsSync(markerFilePath(cli.stdout)) }),
+		});
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(path.dirname(inspected.marker), imageDir);
+		assert.ok(inspected.exists);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("--last-images reads file:/// links from the configured imageDir and the default ~/.pi/images, and still rejects other directories", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-home-"));
+	const home = path.join(root, "home");
+	const imageDir = path.join(root, "custom images (1)");
+	const defaultDir = path.join(home, ".pi", "images");
+	for (const dir of [imageDir, defaultDir]) fs.mkdirSync(dir, { recursive: true });
+	const inCustom = path.join(imageDir, "custom.png");
+	const inDefault = path.join(defaultDir, "default.jpg");
+	const outside = path.join(root, "outside.webp");
+	// Distinct bytes: collectRecentImages dedupes by content.
+	fs.writeFileSync(inCustom, Buffer.from(TINY_PNG_B64, "base64"));
+	fs.writeFileSync(inDefault, Buffer.from("/9j/4AAQSkZJRg==", "base64"));
+	fs.writeFileSync(outside, Buffer.from(TINY_WEBP_B64, "base64"));
+	const sessionFile = path.join(root, "session.jsonl");
+	// Text order = age: custom.png, then outside.webp, then default.jpg (newest).
+	fs.writeFileSync(
+		sessionFile,
+		`${JSON.stringify({
+			id: "m1",
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: `Here you go.\n${imageMarkdown(inCustom)}\n${imageMarkdown(outside)}\n${imageMarkdown(inDefault)}` }] },
+		})}\n`,
+	);
+	const env = { PI_SESSION_FILE: sessionFile, HOME: home, USERPROFILE: home, PI_IMAGEGEN_IMAGE_DIR: imageDir };
+	try {
+		const two = await gemini({ args: ["--last-images", "2"], env });
+		assert.equal(two.result.code, 0, two.result.stderr);
+		// Oldest-first input order: the custom-dir image, then the newer default-dir one; outside.webp was skipped.
+		assert.deepEqual(two.sent[0].input, [
+			{ type: "image", mime_type: "image/png", data: TINY_PNG_B64 },
+			{ type: "image", mime_type: "image/jpeg", data: "/9j/4AAQSkZJRg==" },
+			{ type: "text", text: "a red square" },
+		]);
+
+		// Only those two count as conversation images.
+		const three = await gemini({ args: ["--last-images", "3"], env });
+		assert.equal(three.result.code, 1);
+		assert.match(three.result.stderr, /requested the last 3 conversation images, but only 2 were available/);
+		assert.equal(three.requests.length, 0);
+
+		// Through the config file instead of the env var: the same two directories are whitelisted.
+		const viaConfig = await gemini({
+			args: ["--last-images", "2"],
+			env: { PI_SESSION_FILE: sessionFile, HOME: home, USERPROFILE: home, PI_IMAGEGEN_IMAGE_DIR: "" },
+			config: { imageDir },
+		});
+		assert.equal(viaConfig.result.code, 0, viaConfig.result.stderr);
+		assert.deepEqual(viaConfig.sent[0].input, two.sent[0].input);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("-o pointing at the canonical file (or the image dir) is a no-op — exit 0, no warning, no copy; another path is still copied", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "imagegen-out-"));
+	const imageDir = path.join(root, "images");
+	try {
+		const first = await generate({ config: { imageDir } });
+		assert.equal(first.result.code, 0, first.result.stderr);
+		const canonical = markerFilePath(first.result.stdout);
+		assert.equal(path.dirname(canonical), imageDir);
+		assert.equal(fs.readFileSync(canonical).length, 8);
+
+		for (const output of [canonical, imageDir + path.sep, ` ${canonical} `]) {
+			const same = await generate({ config: { imageDir }, args: ["-o", output] });
+			assert.equal(same.result.code, 0, `${output}: ${same.result.stderr}`);
+			assert.doesNotMatch(same.result.stdout, /Warning:|Also saved to/);
+			assert.doesNotMatch(same.result.stderr, /warning|failed/i);
+			assert.equal(markerFilePath(same.result.stdout), canonical);
+		}
+		assert.deepEqual(fs.readdirSync(imageDir), [path.basename(canonical)]);
+
+		const copyPath = path.join(root, "copies", "copy.png");
+		const copied = await generate({ config: { imageDir }, args: ["-o", copyPath] });
+		assert.equal(copied.result.code, 0, copied.result.stderr);
+		assert.ok(copied.result.stdout.includes(`Also saved to ${copyPath}`), copied.result.stdout);
+		assert.equal(fs.readFileSync(copyPath).length, 8);
+		assert.deepEqual(fs.readdirSync(imageDir), [path.basename(canonical)]); // the canonical copy is untouched
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
 
