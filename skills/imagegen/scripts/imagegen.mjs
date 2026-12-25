@@ -52,7 +52,7 @@ const MARKER = "PI_IMAGEGEN_FILE";
 const IMG_DIR = path.join(os.homedir(), ".pi", "images");
 const CONFIG_FILENAME = "pi-model-images.json";
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_MODEL = "gpt-image-2.5-sunburst";
+const DEFAULT_MODEL = "gpt-image-2.6-sunburst";
 // Codex sends background=auto by default. All three modes are valid for
 // gpt-image-1.x and 2.5; gpt-image-2 accepts only auto/opaque (no transparent).
 const BACKGROUNDS = new Set(["transparent", "opaque", "auto"]);

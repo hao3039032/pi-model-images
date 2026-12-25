@@ -284,7 +284,7 @@ test("repeating the same background spelling is last-wins, not a conflict", asyn
 	assert.equal(aliasRepeated.sent[0].background, "transparent");
 });
 
-test("the default request sends background=auto and model=gpt-image-2.5-sunburst", async () => {
+test("the default request sends background=auto and model=gpt-image-2.6-sunburst", async () => {
 	const { result, requests, sent, inspected } = await generate({
 		// Runs before the temp workspace — which is also HOME here — is deleted.
 		inspect: ({ result: cli }) => {
@@ -297,7 +297,7 @@ test("the default request sends background=auto and model=gpt-image-2.5-sunburst
 	assert.equal(requests[0].path, "/v1/images/generations");
 	assert.equal(sent.length, 1);
 	assert.equal(sent[0].background, "auto");
-	assert.equal(sent[0].model, "gpt-image-2.5-sunburst");
+	assert.equal(sent[0].model, "gpt-image-2.6-sunburst");
 	assert.match(result.stdout, /PI_IMAGEGEN_FILE /);
 	// The marker must point at a real file: 8 bytes is what TINY_PNG_B64 decodes to.
 	assert.ok(inspected, "expected the marked image file to exist on disk");

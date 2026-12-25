@@ -56,7 +56,7 @@ The CLI talks to the OpenAI Images API on its own — and to the Google Interact
 {
 	"baseUrl": "https://api.openai.com/v1",
 	"apiKey": "sk-...",
-	"model": "gpt-image-2.5-sunburst",
+	"model": "gpt-image-2.6-sunburst",
 	"size": "auto",
 	"quality": "auto",
 	"background": "auto"
@@ -67,7 +67,7 @@ The CLI talks to the OpenAI Images API on its own — and to the Google Interact
 |---|---|---|
 | `apiKey` | `OPENAI_API_KEY` env | API key (required). Supports pi's `$ENV_VAR` / `${ENV_VAR}` reference convention |
 | `baseUrl` | `https://api.openai.com/v1` | Base URL of the Images API (any OpenAI-compatible gateway works). Also the fallback for `geminiBaseUrl` — see below |
-| `model` | `gpt-image-2.5-sunburst` | Image model (any Images API model id; use `gpt-image-1` for older deployments). Any `gemini-*` id (optionally prefixed with `models/`, `gemini/` or `vertex_ai/`) is routed to the Google Interactions API instead |
+| `model` | `gpt-image-2.6-sunburst` | Image model (any Images API model id; use `gpt-image-1` for older deployments). Any `gemini-*` id (optionally prefixed with `models/`, `gemini/` or `vertex_ai/`) is routed to the Google Interactions API instead |
 | `size` | `auto` | `1024x1024` / `1536x1024` / `1024x1536` / `auto`, or a custom `WIDTHxHEIGHT` on GPT Image 2.5 / 2.6 Sunburst & Flare (multiples of 16, max 3840, aspect ratio 1:3–3:1). Gemini models: `auto`, a resolution tier `512` / `1K` / `2K` / `4K` / `8K`, or a custom `WIDTHxHEIGHT` (not together with `aspectRatio`) |
 | `quality` | `auto` | `low` / `medium` / `high` / `auto`; GPT Image 2.5 / 2.6 Sunburst & Flare also accept `xhigh` / `max` (standard PNG/JPEG/WebP output only — not with a transparent background). OpenAI models only — ignored for Gemini models |
 | `background` | `auto` | `transparent` / `opaque` / `auto` (codex sends `auto`; `gpt-image-2` accepts only `auto`/`opaque`, while `gpt-image-1.x` and `gpt-image-2.5` accept all three). Gemini models: sent only when the flag / env var is given explicitly or the value is not `auto` — several Nano Banana models reject the field |
